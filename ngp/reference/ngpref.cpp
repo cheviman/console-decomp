@@ -32,7 +32,9 @@
  *    went when it was taken ("FROM TO"); --rom-reads the cartridge's bytes the TMP95C061 reads as data, under
  *    the instruction that read them, as "PC FIRST-LAST" ranges (mdref's and kref's format, which arcade-decomp's
  *    coverage.py reads). The core reads its instructions through the same space as its data: its RDOP marks
- *    them (tlcs900.cpp's one change), and they are left out.
+ *    them (tlcs900.cpp's one change), and they are left out. --handover writes what the program takes from what
+ *    the BIOS left when it started the cartridge (handover.hxx): the bytes it reads before writing them, the BIOS's
+ *    code it goes on entering, and the BIOS's writes from power on to then.
  *
  *    Beside MAME's K2GE, the runtime's (ngp/k2ge.h) takes the window and draws every line when MAME's does,
  *    from the same memory; at the end of every frame their pens are compared, and the run ends saying how
@@ -217,11 +219,18 @@ struct bus_access
 bool g_hdma_recording = false;
 std::vector<bus_access> g_mame_hdma_bus;
 
+uint64_t g_frame = 0;                 // the frame running (1 the first)
+uint8_t bus_r8(offs_t address);
+
+// --handover: what the program takes from what the BIOS left
+#include "handover.hxx"
+
 uint8_t bus_r8(offs_t address)
 {
 	const uint8_t data = ngp_read8(address);
 	if (g_hdma_recording)
 		g_mame_hdma_bus.push_back({ false, uint32_t(address), data });
+	handover_read(uint32_t(address), data);
 	return data;
 }
 
@@ -229,6 +238,7 @@ void bus_w8(offs_t address, uint8_t data)
 {
 	if (g_hdma_recording)
 		g_mame_hdma_bus.push_back({ true, uint32_t(address), data });
+	handover_write(uint32_t(address), data);
 	ngp_write8(address, data);
 }
 
@@ -483,6 +493,8 @@ void reference_cpu::tlcs900_check_irqs()
 	const int kept_iff = (m_sr.b.h >> 4) & 7;
 	tmp95c061_device::tlcs900_check_irqs();
 	const bool mame_taken = m_cycles > kept_cycles;
+	if (mame_taken)
+		handover_interrupt(runtime_pending ? irq.vector : 0xffu);
 	if (runtime_pending)
 	{
 		ngp_tmp95c061_acknowledge(&g_runtime_cpu, &irq);
@@ -688,7 +700,6 @@ void script_poke(void *context, uint32_t address, uint8_t value)
 
 std::ofstream g_log;                  // --log: every instruction of the frames --log-frames names
 uint64_t g_log_first = 0, g_log_last = 0;
-uint64_t g_frame = 0;
 
 // --jumps: where each JP or CALL through a register went, when it was taken. Those are the ones whose
 // memory operand is a register's (the prefixes B0-BF and F3-F5: (r), (r+d8), (r+d16), (r+r8), (r+r16),
@@ -752,6 +763,7 @@ void end_jump(uint32_t pc)
 void on_instruction(offs_t pc)
 {
 	pc &= 0xffffff;
+	handover_instruction(pc);
 	g_executed[pc >> 3] |= uint8_t(1u << (pc & 7));
 	g_instructions++;
 	g_instruction_pc = pc;
@@ -855,10 +867,11 @@ uint64_t fnv(uint64_t hash, const void *data, size_t size)
 }
 
 // The console's state: the TMP95C061's registers, its memories, the K2GE's, the I/O, the game's save area
-// (the board's first 16 KB from GAME_SAVE_BASE; not the BIOS's bytes after it, as the hashes always were)
+// (the board's first 16 KB from GAME_SAVE_BASE; not the BIOS's bytes after it, as the hashes always were). The
+// SR is STATE_GENFLAGS: MAME's core adds no TLCS900_SR entry, which read 0 until 27-11-2026
 uint64_t state_hash()
 {
-	static const int registers[] = { TLCS900_PC, TLCS900_SR, TLCS900_XWA0, TLCS900_XBC0, TLCS900_XDE0,
+	static const int registers[] = { TLCS900_PC, STATE_GENFLAGS, TLCS900_XWA0, TLCS900_XBC0, TLCS900_XDE0,
 		TLCS900_XHL0, TLCS900_XWA1, TLCS900_XBC1, TLCS900_XDE1, TLCS900_XHL1, TLCS900_XWA2, TLCS900_XBC2,
 		TLCS900_XDE2, TLCS900_XHL2, TLCS900_XWA3, TLCS900_XBC3, TLCS900_XDE3, TLCS900_XHL3, TLCS900_XIX,
 		TLCS900_XIY, TLCS900_XIZ, TLCS900_XNSP, TLCS900_XSSP };
@@ -1050,10 +1063,11 @@ int main(int argc, char **argv)
 		" [--rtc YYYYMMDDhhmmss] [--hashes FILE] [--trace FILE] [--jumps FILE] [--rom-reads FILE]"
 		" [--dump FRAME ... --dump-dir DIR]"
 		" [--video-hashes FILE] [--video-dump FRAME ... --video-dir DIR] [--sound-hashes FILE] [--sound-wav FILE]"
-		" [--sound-trace FILE] [--log FILE [--log-frames FIRST LAST]]\n";
+		" [--sound-trace FILE] [--log FILE [--log-frames FIRST LAST]] [--handover FILE]\n";
 	std::string rom_folder = "rom", bios_folder, nvram_path, save_nvram_path, script_path;
 	std::string hashes_path, trace_path, dump_folder = ".", video_hashes_path, video_folder = ".";
 	std::string sound_hashes_path, sound_wav_path, sound_trace_path, log_path, jumps_path, rom_reads_path;
+	std::string handover_path;
 	std::set<uint64_t> dump_frames, video_dump_frames;
 	uint64_t frames = 600;
 	bool frames_given = false;
@@ -1098,6 +1112,8 @@ int main(int argc, char **argv)
 			jumps_path = argv[++index];
 		else if (option == "--rom-reads" && has_value)
 			rom_reads_path = argv[++index];
+		else if (option == "--handover" && has_value)
+			handover_path = argv[++index];
 		else if (option == "--dump")
 			frame_list(dump_frames);
 		else if (option == "--dump-dir" && has_value)
@@ -1131,6 +1147,7 @@ int main(int argc, char **argv)
 		bios_folder = rom_folder;
 	g_record_jumps = !jumps_path.empty();
 	g_record_rom_reads = !rom_reads_path.empty();
+	g_handover_record = !handover_path.empty();
 
 	if (const char *problem = game_rom_set_load(rom_folder.c_str()))
 	{
@@ -1341,6 +1358,11 @@ int main(int argc, char **argv)
 		write_jumps(jumps_path);
 	if (!rom_reads_path.empty())
 		write_reads(rom_reads_path, g_rom_reads, "cartridge bytes the TMP95C061 read as data, by ngpref");
+	if (!handover_path.empty() && !handover_write_file(handover_path))
+	{
+		std::cerr << "The hand-over's file " << handover_path << " cannot be written\n";
+		status = 1;
+	}
 	if (!sound_wav_path.empty())
 		write_wav(sound_wav_path, sound_mix, ns_mix_rate());
 	if (!sound_trace_path.empty())

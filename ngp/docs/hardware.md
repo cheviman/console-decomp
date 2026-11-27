@@ -481,3 +481,9 @@ Addresses in the K2GE sections are offsets in the chip: the CPU sees them at 0x8
 *   Flash: BIOS call VECT_FLASHWRITE, and its own command sequences (AA/55 at 5555/2AAA, F0 reset) at 3F21xx.
 *   BIOS calls (SWI 1): VECT_SHUTDOWN, VECT_CLOCKGEARSET, VECT_RTCGET, VECT_FLASHWRITE, and debug call 0F0h.
 *   Frame wait: one place, WaitSomeFrames, called once, from the global object's routine in MainLoop.
+
+## The BIOS's hand-over (ngpref --handover, on Sonic Pocket Adventure)
+
+*   The BIOS starts the cartridge at the entry its header holds at `0x20001C`, which it keeps at `0x6C00`: its last steps (`FF1F66`-`FF1C84`) clear the K2GE's scroll planes and colour palettes, set every RAM vector from `0x6FB8` to `FF23DF` (a RETI) and the VBLANK's at `0x6FCC` from its table at `FF23C3`, clear the watchdog, and jump there with `pushw (6C02); pushw (6C00); ldf 0; ret` (bank 0; XSSP `0x6C00`).
+*   Before it, it sets the memory controller (`0x38`-`0x48`), the ports and the serial (`0x51`-`0x5F`), the timers (`0x20`-`0x28`, TRUN `0x80`), the A/D, the watchdog and the interrupt levels (`0x68`-`0x7B`), the board's I/O (`0xB2` 01, `0xB3` 04: the power button's NMI, `0xB8` and `0xB9` AA: the sound chip and the Z80 on) and the K2GE (`0x8000` C0, the colour mode `0x87E2` 00 behind the lock at `0x87F0`).
+*   After it, the program goes on running the BIOS's interrupt handlers through the vectors at `FFFF00` (INT4 VBLANK `FF2163`, INT5 `FF2282`, INTT2 `FF22B7`, INTAD `FF2DCE`: each ends in the RAM vector the game set), SWI 1 (`FF2772`) and the calls through the table at `FFFE00`; those handlers read about 25 of the BIOS's variables at `0x6C16`-`0x6F8A` and the I/O `0xB0`-`0xB3`. The VBLANK handler counts the frames since the last A/D at `0x6C18` (a reading every `0x6C1A` = 600 frames), so that count depends on how long the BIOS ran.
