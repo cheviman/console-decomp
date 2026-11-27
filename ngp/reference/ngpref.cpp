@@ -34,7 +34,10 @@
  *    coverage.py reads). The core reads its instructions through the same space as its data: its RDOP marks
  *    them (tlcs900.cpp's one change), and they are left out. --handover writes what the program takes from what
  *    the BIOS left when it started the cartridge (handover.hxx): the bytes it reads before writing them, the BIOS's
- *    code it goes on entering, and the BIOS's writes from power on to then.
+ *    code it goes on entering, and the BIOS's writes from power on to then. --boot puts the BIOS's boot in C
+ *    (ngp/bios.h) in place of what the BIOS left at the hand-over, and writes how it differs from it (boot.hxx);
+ *    --bus-hashes writes a hash a frame of the program's bus: every byte the TMP95C061 fetches, reads or
+ *    writes, with its address, so that a run with --boot can be compared with one without it.
  *
  *    Beside MAME's K2GE, the runtime's (ngp/k2ge.h) takes the window and draws every line when MAME's does,
  *    from the same memory; at the end of every frame their pens are compared, and the run ends saying how
@@ -62,6 +65,7 @@
 #include "k2gevideo.h"
 #include "ngp/k2ge.h"
 #include "ngp/tmp95c061.h"
+#include "ngp/bios.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -225,12 +229,27 @@ uint8_t bus_r8(offs_t address);
 // --handover: what the program takes from what the BIOS left
 #include "handover.hxx"
 
+// --bus-hashes: the program's bus, every byte the TMP95C061 fetches, reads or writes (its micro DMA's too, not
+// the reads without side effects of the disassembler), with its address, a hash a frame
+bool g_bus_record = false;
+uint64_t g_bus_hash = 0xcbf29ce484222325ull;
+
+void bus_hash(uint8_t kind, uint32_t address, uint8_t data)
+{
+	if (!g_bus_record || g_machine.m_side_effects_disabled)
+		return;
+	const uint8_t bytes[5] = { kind, uint8_t(address), uint8_t(address >> 8), uint8_t(address >> 16), data };
+	for (uint8_t byte : bytes)
+		g_bus_hash = (g_bus_hash ^ byte) * 0x100000001b3ull;
+}
+
 uint8_t bus_r8(offs_t address)
 {
 	const uint8_t data = ngp_read8(address);
 	if (g_hdma_recording)
 		g_mame_hdma_bus.push_back({ false, uint32_t(address), data });
 	handover_read(uint32_t(address), data);
+	bus_hash(g_cpu->fetching() ? 2 : 0, uint32_t(address), data);
 	return data;
 }
 
@@ -239,6 +258,7 @@ void bus_w8(offs_t address, uint8_t data)
 	if (g_hdma_recording)
 		g_mame_hdma_bus.push_back({ true, uint32_t(address), data });
 	handover_write(uint32_t(address), data);
+	bus_hash(1, uint32_t(address), data);
 	ngp_write8(address, data);
 }
 
@@ -696,6 +716,9 @@ void script_poke(void *context, uint32_t address, uint8_t value)
 		ngp_board.sound_ram[address - 0x7000] = value;
 }
 
+// --boot: the BIOS's boot in C put in place of the BIOS's at the hand-over
+#include "boot.hxx"
+
 // ---- running ----
 
 std::ofstream g_log;                  // --log: every instruction of the frames --log-frames names
@@ -764,6 +787,7 @@ void on_instruction(offs_t pc)
 {
 	pc &= 0xffffff;
 	handover_instruction(pc);
+	boot_instruction();
 	g_executed[pc >> 3] |= uint8_t(1u << (pc & 7));
 	g_instructions++;
 	g_instruction_pc = pc;
@@ -1063,11 +1087,12 @@ int main(int argc, char **argv)
 		" [--rtc YYYYMMDDhhmmss] [--hashes FILE] [--trace FILE] [--jumps FILE] [--rom-reads FILE]"
 		" [--dump FRAME ... --dump-dir DIR]"
 		" [--video-hashes FILE] [--video-dump FRAME ... --video-dir DIR] [--sound-hashes FILE] [--sound-wav FILE]"
-		" [--sound-trace FILE] [--log FILE [--log-frames FIRST LAST]] [--handover FILE]\n";
+		" [--sound-trace FILE] [--log FILE [--log-frames FIRST LAST]] [--handover FILE] [--boot FILE]"
+		" [--bus-hashes FILE]\n";
 	std::string rom_folder = "rom", bios_folder, nvram_path, save_nvram_path, script_path;
 	std::string hashes_path, trace_path, dump_folder = ".", video_hashes_path, video_folder = ".";
 	std::string sound_hashes_path, sound_wav_path, sound_trace_path, log_path, jumps_path, rom_reads_path;
-	std::string handover_path;
+	std::string handover_path, boot_path, bus_hashes_path;
 	std::set<uint64_t> dump_frames, video_dump_frames;
 	uint64_t frames = 600;
 	bool frames_given = false;
@@ -1114,6 +1139,10 @@ int main(int argc, char **argv)
 			rom_reads_path = argv[++index];
 		else if (option == "--handover" && has_value)
 			handover_path = argv[++index];
+		else if (option == "--boot" && has_value)
+			boot_path = argv[++index];
+		else if (option == "--bus-hashes" && has_value)
+			bus_hashes_path = argv[++index];
 		else if (option == "--dump")
 			frame_list(dump_frames);
 		else if (option == "--dump-dir" && has_value)
@@ -1147,7 +1176,9 @@ int main(int argc, char **argv)
 		bios_folder = rom_folder;
 	g_record_jumps = !jumps_path.empty();
 	g_record_rom_reads = !rom_reads_path.empty();
-	g_handover_record = !handover_path.empty();
+	g_boot = !boot_path.empty();
+	g_handover_record = !handover_path.empty() || g_boot;     // the boot is compared with what it records
+	g_bus_record = !bus_hashes_path.empty();
 
 	if (const char *problem = game_rom_set_load(rom_folder.c_str()))
 	{
@@ -1172,6 +1203,7 @@ int main(int argc, char **argv)
 		std::cerr << "The NVRAM " << nvram_path << " cannot be read (" << kNvramSize << " bytes)\n";
 		return 1;
 	}
+	g_boot_restart = nvram_loaded;
 
 	ngp_script *script = nullptr;
 	if (!script_path.empty())
@@ -1249,9 +1281,11 @@ int main(int argc, char **argv)
 		if (!g_log_last)
 			g_log_first = 1, g_log_last = 1;
 	}
-	std::ofstream hashes, video_hashes, sound_hashes;
+	std::ofstream hashes, video_hashes, sound_hashes, bus_hashes;
 	if (!hashes_path.empty())
 		hashes.open(hashes_path);
+	if (!bus_hashes_path.empty())
+		bus_hashes.open(bus_hashes_path);
 	if (!video_hashes_path.empty())
 		video_hashes.open(video_hashes_path);
 	if (!sound_hashes_path.empty())
@@ -1284,6 +1318,13 @@ int main(int argc, char **argv)
 			char text[48];
 			std::snprintf(text, sizeof(text), "%" PRIu64 " %016" PRIx64 "\n", frame, state_hash());
 			hashes << text;
+		}
+		if (bus_hashes.is_open())
+		{
+			char text[48];
+			std::snprintf(text, sizeof(text), "%" PRIu64 " %016" PRIx64 "\n", frame, g_bus_hash);
+			bus_hashes << text;
+			g_bus_hash = 0xcbf29ce484222325ull;
 		}
 		if (dump_frames.count(frame))
 			dump_frame(dump_folder, frame);
@@ -1361,6 +1402,11 @@ int main(int argc, char **argv)
 	if (!handover_path.empty() && !handover_write_file(handover_path))
 	{
 		std::cerr << "The hand-over's file " << handover_path << " cannot be written\n";
+		status = 1;
+	}
+	if (!boot_path.empty() && !boot_write_file(boot_path))
+	{
+		std::cerr << "The boot's file " << boot_path << " cannot be written\n";
 		status = 1;
 	}
 	if (!sound_wav_path.empty())

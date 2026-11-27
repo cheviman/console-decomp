@@ -4,7 +4,7 @@
  *                 (k2gevideo.h)
  *    Version:     0.1.0
  *    Created:     26-11-2026
- *    Modified:    26-11-2026
+ *    Modified:    27-11-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -41,6 +41,7 @@ public:
 	explicit video(const nv::machine_config &config) : nv::k2ge_device(config, "k1ge", nullptr, 6144000) {}
 
 	const nv::u8 *memory() const { return m_vram.get(); }
+	void load(const uint8_t *memory) { std::memcpy(m_vram.get(), memory, 0x4000); }
 	const nv::bitmap_ind16 &bitmap() const { return m_bitmap; }
 };
 
@@ -105,4 +106,9 @@ void nv_pens(uint16_t *pens)
 const uint8_t *nv_memory(void)
 {
 	return g_video->memory();
+}
+
+void nv_load(const uint8_t *memory)
+{
+	g_video->load(memory);
 }

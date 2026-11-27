@@ -3,7 +3,7 @@
  *    Description: the reference's video side of the Neo Geo Pocket Color: MAME's K2GE on the console's time
  *    Version:     0.1.0
  *    Created:     26-11-2026
- *    Modified:    26-11-2026
+ *    Modified:    27-11-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -50,6 +50,10 @@ void nv_pens(uint16_t *pens);
 
 /* The chip's memory (16 KB), for the state's hash */
 const uint8_t *nv_memory(void);
+
+/* The chip's memory (16 KB) replaced by 'memory', as it is: no write's masks or calls, the chip's timing and
+   what it took at the last line 0 (the window) kept (ngpref --boot puts the boot's memory in place with it) */
+void nv_load(const uint8_t *memory);
 
 #ifdef __cplusplus
 }
