@@ -67,7 +67,13 @@ submodules), and says which console it is. Nothing here is a game's: no ROM, no 
   - `docs/hardware.md`: the console as MAME 0.289 describes it, every fact cited to its file and line.
 - `tlcs900/`: the Toshiba TLCS-900/H: MAME 0.289's core, its TMP95C061 and its disassembler (`mame/`), and the
   stand-in for MAME's emu.h they build on (`stub/`), unchanged but for one thing: the core's RDOP marks its
-  instruction fetches, which go through the same space as its data (said in tlcs900.cpp's header).
+  instruction fetches, which go through the same space as its data (said in tlcs900.cpp's header). The
+  frontend's instruction decoder (`disassembler.py`, Python): MAME's dasm900 ported on its own tables
+  (`tables.py`, written from dasm900.cpp and tmp95c061.cpp entry for entry), its text and length MAME's exactly,
+  with each instruction's operands (register, memory form, displacement, value) as the core computes them and its
+  control flow. `ngp/reference/compare_tlcs900_with_mame.py` runs MAME's own (`oracle_tlcs900`) and diffs both at
+  every offset of an image of every opcode after every form that leads to it, of the BIOS and of a cartridge;
+  `tlcs900/test_disassembler.py` checks the structured fields MAME does not print.
 
 The material read for reference (Sega's manuals, BlastEm's source, the GEMS research) lives in `external/`,
 which git ignores: it is read, never committed.
@@ -94,8 +100,10 @@ which git ignores: it is read, never committed.
       `ngpref`'s runs
 - [x] The Neo Geo Pocket Color's board in C (memory, I/O, clock, pad, flash, NVRAM): `ngpref` runs on it with
       the same hashes, and its flash is MAME's on random command sequences
-- [ ] The rest of the Neo Geo Pocket Color's model in C (the K2GE's registers, the TMP95C061's timers and
-      interrupts, the T6W28 and the DACs) and its BIOS in C, checked against `ngpref`
+- [x] The rest of the Neo Geo Pocket Color's model in C (the K2GE's registers, the TMP95C061's timers and
+      interrupts, the T6W28 and the DACs) and its BIOS's boot in C, each run beside MAME's in `ngpref`
+- [x] The TLCS-900/H decoder: the same text and length as MAME's dasm900 at every offset of Sonic Pocket
+      Adventure's cartridge, of the BIOS and of an image of every opcode
 
 ## Using it from a game
 

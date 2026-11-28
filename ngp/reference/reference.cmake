@@ -3,8 +3,9 @@
 #              program and the console's BIOS on MAME's TMP95C061, with MAME's Z80, T6W28 and K2GE),
 #              test_k2ge and test_k2ge_registers (the runtime's K2GE against MAME's), test_flash (the
 #              board's flash against MAME's), test_ngpsound (the sound side), test_t6w28 (the runtime's
-#              T6W28 against MAME's), test_mix (the runtime's mix against MAME's DACs and ngp.cpp's routes) and
-#              test_tmp95c061 (the runtime's TMP95C061 devices against MAME's)
+#              T6W28 against MAME's), test_mix (the runtime's mix against MAME's DACs and ngp.cpp's routes),
+#              test_tmp95c061 (the runtime's TMP95C061 devices against MAME's) and oracle_tlcs900 (MAME's
+#              TLCS-900/H disassembler over an image, which compare_tlcs900_with_mame.py checks tlcs900/ against)
 # Version:     0.1.0
 # Created:     26-11-2026
 # Modified:    27-11-2026
@@ -119,6 +120,14 @@ add_executable(test_tmp95c061 ${NGP_REFERENCE}/test_tmp95c061.cpp)
 target_link_libraries(test_tmp95c061 PRIVATE ngp_tlcs900_reference ngp_runtime)
 if(MSVC)
 	target_compile_options(test_tmp95c061 PRIVATE ${NGP_MSVC_WARNINGS})
+endif()
+
+# MAME's TLCS-900/H disassembler over an image, one line per offset: what compare_tlcs900_with_mame.py checks
+# tlcs900/disassembler.py against
+add_executable(oracle_tlcs900 ${NGP_REFERENCE}/oracle_tlcs900.cpp)
+target_link_libraries(oracle_tlcs900 PRIVATE ngp_tlcs900_reference)
+if(MSVC)
+	target_compile_options(oracle_tlcs900 PRIVATE ${NGP_MSVC_WARNINGS})
 endif()
 
 # ngpref
