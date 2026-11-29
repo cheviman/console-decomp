@@ -47,7 +47,9 @@ submodules), and says which console it is. Nothing here is a game's: no ROM, no 
     MAME's pens, and a pen's colour as the registers and palettes give it); and what the console's tools
     share: the control scripts the tests run (`ngp/script.h`: the pad, Option and the power button, and
     pokes of the RAM), and the reader of the player's cartridge and BIOS (`ngp_cartridge`, the Mega Drive's
-    reader). The rest of the console's model comes next.
+    reader); and the TLCS-900/H's operations (`ngp/tlcs900.h`, `src/tlcs900.c`: MAME's 900tbl.hxx in C,
+    written by `tlcs900/port_ops.py`), which the program translated to C calls. The rest of the console's model
+    comes next.
   - `reference/`: `ngpref`, the original program and the console's BIOS on MAME's TMP95C061 (`tlcs900/`),
     with MAME's Z80, T6W28 and the two DACs (`sound/ngpsound.cpp`) and MAME's K2GE
     (`video/k2gevideo.cpp`), wired as MAME's ngp.cpp wires them, without MAME's device framework: each on a
@@ -57,13 +59,17 @@ submodules), and says which console it is. Nothing here is a game's: no ROM, no 
     NVRAM (`--nvram`, `--save-nvram`: MAME's ngpc.nv). Per frame: hashes of the state, the picture and the
     sound; over a run: the code executed (`--trace`), where each JP or CALL through a register went
     (`--jumps`), the cartridge's bytes read as data (`--rom-reads`), every instruction disassembled (`--log`),
+    every write (and read) of some bytes with its frame and PC (`--watch`),
     dumps of the memories, the picture as BMP and the sound as WAV. Beside MAME's K2GE the runtime's draws
     every line when MAME's does, and the run ends saying how many lines differed. `test_k2ge`
     (`video/test_k2ge.cpp`) checks the runtime's K2GE against MAME's on dumps of the chip's memory, each also
     with its planes swapped, in the K1GE-compatible mode, with a small window and with its sprites past the
     right edge. `test_flash` runs the board's flash and MAME's (`flash.hxx`, ngp.cpp's flash commands as
     they are) side by side on random command sequences, over cartridges of every size MAME takes. `mame/`
-    holds MAME 0.289's ngp.cpp, K1GE/K2GE and T6W28, as the description of the console.
+    holds MAME 0.289's ngp.cpp, K1GE/K2GE and T6W28, as the description of the console. `ngpref_translated`
+    (built when the game gives `NGP_TRANSLATED`, the library of its translated program) runs that program beside
+    MAME's core an instruction at a time (`--check-translated`, `translated.hxx`): every register, the cycles and
+    every byte read and written, compared.
   - `docs/hardware.md`: the console as MAME 0.289 describes it, every fact cited to its file and line.
 - `tlcs900/`: the Toshiba TLCS-900/H: MAME 0.289's core, its TMP95C061 and its disassembler (`mame/`), and the
   stand-in for MAME's emu.h they build on (`stub/`), unchanged but for one thing: the core's RDOP marks its
@@ -73,7 +79,10 @@ submodules), and says which console it is. Nothing here is a game's: no ROM, no 
   with each instruction's operands (register, memory form, displacement, value) as the core computes them and its
   control flow. `ngp/reference/compare_tlcs900_with_mame.py` runs MAME's own (`oracle_tlcs900`) and diffs both at
   every offset of an image of every opcode after every form that leads to it, of the BIOS and of a cartridge;
-  `tlcs900/test_disassembler.py` checks the structured fields MAME does not print.
+  `tlcs900/test_disassembler.py` checks the structured fields MAME does not print. The translator's first step
+  (`translate.py`): each instruction its C, MAME's decode worked out from its bytes at translate time
+  (`stage.py`, from 900tbl.hxx's prepare_operands and prefix handlers and 900htbl.hxx's tables) and MAME's
+  operation called (`ngp/runtime/src/tlcs900.c`), the same registers, flags, cycles and bus accesses as MAME's core.
 
 The material read for reference (Sega's manuals, BlastEm's source, the GEMS research) lives in `external/`,
 which git ignores: it is read, never committed.
@@ -104,6 +113,9 @@ which git ignores: it is read, never committed.
       interrupts, the T6W28 and the DACs) and its BIOS's boot in C, each run beside MAME's in `ngpref`
 - [x] The TLCS-900/H decoder: the same text and length as MAME's dasm900 at every offset of Sonic Pocket
       Adventure's cartridge, of the BIOS and of an image of every opcode
+- [x] The TLCS-900/H translated an instruction at a time (`tlcs900/translate.py`): every instruction Sonic Pocket
+      Adventure's scenarios run, the same as MAME's core in `ngpref_translated --check-translated`
+- [ ] The translated program's functions and flow as C, on the runtime's board by frames
 
 ## Using it from a game
 

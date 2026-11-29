@@ -137,3 +137,16 @@ target_link_libraries(ngpref PRIVATE ngp_tlcs900_reference ngp_sound_reference n
 if(MSVC)
 	target_compile_options(ngpref PRIVATE ${NGP_MSVC_WARNINGS})
 endif()
+
+# ngpref_translated: ngpref with --check-translated, the game's program translated to C run beside MAME's core an
+# instruction at a time (translated.hxx); the game names the library that holds its translation
+# (ngp_translated_step) in NGP_TRANSLATED
+if(NGP_TRANSLATED)
+	add_executable(ngpref_translated ${NGP_REFERENCE}/ngpref.cpp)
+	target_compile_definitions(ngpref_translated PRIVATE NGP_TRANSLATED=1)
+	target_link_libraries(ngpref_translated PRIVATE ngp_tlcs900_reference ngp_sound_reference ngp_video_reference
+		ngp_runtime ${NGP_GAME_DATA} ${NGP_TRANSLATED})
+	if(MSVC)
+		target_compile_options(ngpref_translated PRIVATE ${NGP_MSVC_WARNINGS})
+	endif()
+endif()

@@ -4,7 +4,7 @@
  *                 MAME's cores (TMP95C061, Z80, T6W28, K2GE), frame by frame from a controls script
  *    Version:     0.1.0
  *    Created:     26-11-2026
- *    Modified:    27-11-2026
+ *    Modified:    28-11-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -37,7 +37,11 @@
  *    code it goes on entering, and the BIOS's writes from power on to then. --boot puts the BIOS's boot in C
  *    (ngp/bios.h) in place of what the BIOS left at the hand-over, and writes how it differs from it (boot.hxx);
  *    --bus-hashes writes a hash a frame of the program's bus: every byte the TMP95C061 fetches, reads or
- *    writes, with its address, so that a run with --boot can be compared with one without it.
+ *    writes, with its address, so that a run with --boot can be compared with one without it. --watch FIRST LAST
+ *    FILE writes every write of the TMP95C061 to those bytes (hexadecimal), with the frame and the instruction's PC,
+ *    and with --watch-reads every read too: a watch of the RAM while a scenario plays. Built as ngpref_translated
+ *    (NGP_TRANSLATED, with the game's program translated to C), --check-translated FILE runs the translation beside
+ *    MAME's core an instruction at a time and writes where they differ (translated.hxx).
  *
  *    Beside MAME's K2GE, the runtime's (ngp/k2ge.h) takes the window and draws every line when MAME's does,
  *    from the same memory; at the end of every frame their pens are compared, and the run ends saying how
@@ -66,6 +70,9 @@
 #include "ngp/k2ge.h"
 #include "ngp/tmp95c061.h"
 #include "ngp/bios.h"
+#ifdef NGP_TRANSLATED
+#include "ngp/tlcs900.h"
+#endif
 
 #include <algorithm>
 #include <cinttypes>
@@ -136,10 +143,94 @@ public:
 	// The runtime's registers (ngp/tmp95c061.h) against MAME's, at the end of a frame
 	void compare_registers(uint64_t frame);
 
+#ifdef NGP_TRANSLATED
+	// --check-translated (translated.hxx): the core's state as the translated program's CPU, and how two differ
+	void tl_state(tlcs900_t *c) const
+	{
+		for (int bank = 0; bank < 4; bank++)
+		{
+			c->xwa[bank].d = m_xwa[bank].d;
+			c->xbc[bank].d = m_xbc[bank].d;
+			c->xde[bank].d = m_xde[bank].d;
+			c->xhl[bank].d = m_xhl[bank].d;
+			c->dmas[bank].d = m_dmas[bank].d;
+			c->dmad[bank].d = m_dmad[bank].d;
+			c->dmac[bank].d = m_dmac[bank].d;
+			c->dmam[bank].d = m_dmam[bank].d;
+		}
+		c->xix.d = m_xix.d;
+		c->xiy.d = m_xiy.d;
+		c->xiz.d = m_xiz.d;
+		c->xssp.d = m_xssp.d;
+		c->xnsp.d = m_xnsp.d;
+		c->pc.d = m_pc.d;
+		c->sr.d = m_sr.d;
+		c->f2.d = m_f2.d;
+		c->prefetch_clear = m_prefetch_clear;
+		c->irq_inhibit = m_irq_inhibit;
+		c->check_irqs = m_check_irqs;
+		c->dummy.d = m_dummy.d;
+		c->op = m_op;
+		c->ea1.d = m_ea1.d;
+		c->ea2.d = m_ea2.d;
+		c->imm1.d = m_imm1.d;
+		c->imm2.d = m_imm2.d;
+		c->cycles = m_cycles;
+		c->halted = m_halted;
+		c->regbank = m_regbank;
+	}
+
+	static std::string tl_unlike(const tlcs900_t &t, const tlcs900_t &m)
+	{
+		std::string text;
+		char buffer[96];
+		auto check = [&](const char *name, uint32_t translated, uint32_t mame) {
+			if (translated != mame)
+			{
+				std::snprintf(buffer, sizeof(buffer), " %s %X (MAME's %X)", name, translated, mame);
+				text += buffer;
+			}
+		};
+		static const char *banked[4] = { "XWA", "XBC", "XDE", "XHL" };
+		for (int bank = 0; bank < 4; bank++)
+		{
+			const tl_pair *tr[4] = { &t.xwa[bank], &t.xbc[bank], &t.xde[bank], &t.xhl[bank] };
+			const tl_pair *mr[4] = { &m.xwa[bank], &m.xbc[bank], &m.xde[bank], &m.xhl[bank] };
+			for (int reg = 0; reg < 4; reg++)
+			{
+				std::snprintf(buffer, sizeof(buffer), "%s%d", banked[reg], bank);
+				check(std::string(buffer).c_str(), tr[reg]->d, mr[reg]->d);
+			}
+			std::snprintf(buffer, sizeof(buffer), "DMA%d", bank);
+			const std::string dma(buffer);
+			check((dma + "S").c_str(), t.dmas[bank].d, m.dmas[bank].d);
+			check((dma + "D").c_str(), t.dmad[bank].d, m.dmad[bank].d);
+			check((dma + "C").c_str(), t.dmac[bank].d, m.dmac[bank].d);
+			check((dma + "M").c_str(), t.dmam[bank].d, m.dmam[bank].d);
+		}
+		check("XIX", t.xix.d, m.xix.d);
+		check("XIY", t.xiy.d, m.xiy.d);
+		check("XIZ", t.xiz.d, m.xiz.d);
+		check("XSSP", t.xssp.d, m.xssp.d);
+		check("XNSP", t.xnsp.d, m.xnsp.d);
+		check("PC", t.pc.d, m.pc.d);
+		check("SR", t.sr.d, m.sr.d);
+		check("F'", t.f2.d, m.f2.d);
+		check("prefetch_clear", t.prefetch_clear, m.prefetch_clear);
+		check("irq_inhibit", t.irq_inhibit, m.irq_inhibit);
+		check("check_irqs", uint32_t(t.check_irqs), uint32_t(m.check_irqs));
+		check("cycles", uint32_t(t.cycles), uint32_t(m.cycles));
+		check("halted", uint32_t(t.halted), uint32_t(m.halted));
+		check("regbank", uint32_t(t.regbank), uint32_t(m.regbank));
+		return text;
+	}
+#endif
+
 protected:
 	// The runtime's TMP95C061 beside this one: MAME's execute_run calls these around each instruction, and each
 	// runs MAME's, then the runtime's, and compares them (below, with the runtime's chip)
 	void execute_set_input(int line, int state) override;
+	void tlcs900_handle_ad() override;
 	void tlcs900_handle_timers() override;
 	void tlcs900_check_hdma() override;
 	void tlcs900_check_irqs() override;
@@ -229,6 +320,9 @@ uint8_t bus_r8(offs_t address);
 // --handover: what the program takes from what the BIOS left
 #include "handover.hxx"
 
+// --check-translated: the game's translated program beside MAME's core
+#include "translated.hxx"
+
 // --bus-hashes: the program's bus, every byte the TMP95C061 fetches, reads or writes (its micro DMA's too, not
 // the reads without side effects of the disassembler), with its address, a hash a frame
 bool g_bus_record = false;
@@ -243,9 +337,28 @@ void bus_hash(uint8_t kind, uint32_t address, uint8_t data)
 		g_bus_hash = (g_bus_hash ^ byte) * 0x100000001b3ull;
 }
 
+// --watch: the TMP95C061's writes (and with --watch-reads its reads, not its fetches) of the bytes FIRST-LAST, a
+// line each: "FRAME PC W|R ADDRESS VALUE" (the instruction's PC; its micro DMA's under the instruction it stopped)
+std::ofstream g_watch;
+uint32_t g_watch_first = 1, g_watch_last = 0;
+bool g_watch_reads = false;
+
+void watch(char kind, uint32_t address, uint8_t data)
+{
+	if (address < g_watch_first || address > g_watch_last || g_machine.m_side_effects_disabled || !g_watch.is_open())
+		return;
+	char text[64];
+	std::snprintf(text, sizeof(text), "%" PRIu64 " %06X %c %06X %02X\n", g_frame, g_instruction_pc, kind, address,
+		data);
+	g_watch << text;
+}
+
 uint8_t bus_r8(offs_t address)
 {
 	const uint8_t data = ngp_read8(address);
+	tl_record('R', uint32_t(address), data);
+	if (g_watch_reads && !g_cpu->fetching())
+		watch('R', uint32_t(address), data);
 	if (g_hdma_recording)
 		g_mame_hdma_bus.push_back({ false, uint32_t(address), data });
 	handover_read(uint32_t(address), data);
@@ -259,6 +372,8 @@ void bus_w8(offs_t address, uint8_t data)
 		g_mame_hdma_bus.push_back({ true, uint32_t(address), data });
 	handover_write(uint32_t(address), data);
 	bus_hash(1, uint32_t(address), data);
+	watch('W', uint32_t(address), data);
+	tl_record('W', uint32_t(address), data);
 	ngp_write8(address, data);
 }
 
@@ -472,6 +587,14 @@ void reference_cpu::execute_set_input(int line, int state)
 	if (known && released != (mame_released ? 1 : 0))
 		note_cpu_unlike(g_cpu_states_unlike, "an input: HALT released by one chip and not the other");
 	compare_beside("an input");
+}
+
+// The first of the four after an instruction: --check-translated compares it here, before the A/D's end can set
+// check_irqs (translated.hxx)
+void reference_cpu::tlcs900_handle_ad()
+{
+	tl_end();
+	tmp95c061_device::tlcs900_handle_ad();
 }
 
 void reference_cpu::tlcs900_handle_timers()
@@ -786,6 +909,7 @@ void end_jump(uint32_t pc)
 void on_instruction(offs_t pc)
 {
 	pc &= 0xffffff;
+	tl_begin(pc);
 	handover_instruction(pc);
 	boot_instruction();
 	g_executed[pc >> 3] |= uint8_t(1u << (pc & 7));
@@ -1088,7 +1212,8 @@ int main(int argc, char **argv)
 		" [--dump FRAME ... --dump-dir DIR]"
 		" [--video-hashes FILE] [--video-dump FRAME ... --video-dir DIR] [--sound-hashes FILE] [--sound-wav FILE]"
 		" [--sound-trace FILE] [--log FILE [--log-frames FIRST LAST]] [--handover FILE] [--boot FILE]"
-		" [--bus-hashes FILE]\n";
+		" [--bus-hashes FILE] [--watch FIRST LAST FILE [--watch-reads]]"
+		" [--check-translated FILE]\n";
 	std::string rom_folder = "rom", bios_folder, nvram_path, save_nvram_path, script_path;
 	std::string hashes_path, trace_path, dump_folder = ".", video_hashes_path, video_folder = ".";
 	std::string sound_hashes_path, sound_wav_path, sound_trace_path, log_path, jumps_path, rom_reads_path;
@@ -1159,6 +1284,21 @@ int main(int argc, char **argv)
 			sound_wav_path = argv[++index];
 		else if (option == "--sound-trace" && has_value)
 			sound_trace_path = argv[++index];
+		else if (option == "--watch" && index + 3 < argc)
+		{
+			g_watch_first = uint32_t(std::strtoul(argv[++index], nullptr, 16));
+			g_watch_last = uint32_t(std::strtoul(argv[++index], nullptr, 16));
+			g_watch.open(argv[++index]);
+		}
+		else if (option == "--watch-reads")
+			g_watch_reads = true;
+#ifdef NGP_TRANSLATED
+		else if (option == "--check-translated" && has_value)
+		{
+			g_tl_out.open(argv[++index]);
+			g_tl_check = true;
+		}
+#endif
 		else if (option == "--log" && has_value)
 			log_path = argv[++index];
 		else if (option == "--log-frames" && index + 2 < argc)
@@ -1393,6 +1533,7 @@ int main(int argc, char **argv)
 	std::cout << '\n'
 		<< "runtime TMP95C061: " << g_cpu_irqs_taken << " interrupts taken, " << g_cpu_dma_moves
 		<< " micro DMA moves\n";
+	tl_summary();
 	if (!trace_path.empty())
 		write_addresses(trace_path, g_executed, 1u << 24, 6, "TMP95C061 addresses executed by ngpref");
 	if (!jumps_path.empty())
