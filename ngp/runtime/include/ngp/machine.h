@@ -5,7 +5,7 @@
  *                 Z80's lines), the flash cartridge, and the NVRAM
  *    Version:     0.1.0
  *    Created:     27-11-2026
- *    Modified:    27-11-2026
+ *    Modified:    29-11-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -19,6 +19,10 @@
  *    RAM at 004000-006FFF, the Z80's RAM at 007000-007FFF (the Z80's 0000-0FFF), the K2GE at 008000-00BFFF
  *    (the host's), the cartridge's flash chips at 200000-3FFFFF and 800000-9FFFFF, the BIOS at FF0000-FFFFFF.
  *    The bus is 8 bits wide: a word or a long is its bytes in order, the lowest address first.
+ *
+ *    With no dump in the slot (ngp_board.cartridge NULL) and no BIOS dump (ngp_board.bios NULL), the host gives
+ *    the bytes of both spaces from the game's assets (hooks.data_at): a decompiled game that runs on no dump
+ *    (ngp/game.h's ngp_game_load_data).
  *
  *    The cartridge is read in place and never written: the board keeps in its RAM what the program can
  *    change of it, NGP_SAVE_SIZE bytes from the place the host names (a game's save area and the flash after
@@ -78,7 +82,11 @@ typedef struct ngp_hooks
 	void (*z80_nmi)(void);                               /* a write of I/O 3A */
 	void (*z80_irq)(void);                               /* TO3 rising on port A raises the Z80's IRQ */
 	void (*nmi)(int asserted);                           /* the TMP95C061's NMI line (the power button) */
-	void (*data_read)(uint32_t address);                 /* (optional) a byte of the cartridge read */
+	void (*data_read)(uint32_t address);                 /* (optional) a byte of the cartridge or the BIOS read */
+	/* (optional) with no dump in the slot or no BIOS dump (cartridge or bios NULL): the place of the byte at
+	   'address' (200000-3FFFFF, FF0000-FFFFFF) in the game's assets, or NULL where they have none (it reads 0,
+	   counted in data_missing). The save area and the flash's IDs stay the board's */
+	const uint8_t *(*data_at)(uint32_t address);
 } ngp_hooks;
 
 /* A flash chip, as MAME's ngp_state keeps it, with what reads give at its 16 bytes of IDs */
@@ -118,6 +126,8 @@ typedef struct ngp_machine
 
 	uint64_t flash_writes;           /* statistics: writes to the cartridge's space */
 	uint64_t flash_lost;             /* programs and erases MAME would have done outside the save area */
+	uint64_t data_missing;           /* reads of the cartridge's or the BIOS's space where the assets have no byte */
+	uint32_t first_missing;          /* the first of them */
 
 	ngp_hooks hooks;
 } ngp_machine;
@@ -140,6 +150,9 @@ void ngp_write8(uint32_t address, uint8_t data);
 
 /* What the program reads in the cartridge's space (0-3FFFFF: chip 0, then chip 1) now, without side effects */
 uint8_t ngp_cartridge_byte(uint32_t offset);
+
+/* Where that byte is (the flash's IDs, the save area, the dump or the assets), or NULL where nothing holds it */
+const uint8_t *ngp_cartridge_place(uint32_t offset);
 
 /* The TMP95C061 writes port A: TO3 (bit 3) rising raises the Z80's IRQ (MAME's tlcs900_porta) */
 void ngp_port_a(uint8_t data);

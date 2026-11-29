@@ -1,0 +1,356 @@
+/**
+ *    Name:        game.c
+ *    Description: what a Neo Geo Pocket Color game's decompiled C calls (ngp/game.h): the waits, where the time
+ *                 passes and the interrupts are taken; the SR's changes; the object loop's call and an object's
+ *                 end; LDC's control registers; the faults
+ *    Version:     0.1.0
+ *    Created:     29-11-2026
+ *    Modified:    29-11-2026
+ *    Author:      Sebastian Toyos
+ *
+ *    license:BSD-3-Clause
+ *    The interrupt taken is tmp95c061.cpp's tlcs900_check_irqs (MAME 0.289) with the runtime chip's choice
+ *    (ngp_tmp95c061_pending), as ngp/program.c takes it for the function form: the SR's IFF set to the level
+ *    the chip gives, the handler the BIOS's vector names called as a C function, and the SR put back when it
+ *    comes back (its RETI). The C has no stack for the PC and the SR the CPU pushes: the handler's C returns to
+ *    the code it interrupted, and the SR is kept here. Interrupts are checked where MAME's core would check them
+ *    first after the time passed or the SR changed: after a wait's step, in HALT, after EI and a write of the SR.
+ *
+ *    The program's data is the game's assets (ngp/data_assets.h: FOLDER/pieces, the pieces its extractor writes),
+ *    loaded once (ngp_game_load_data): a table the C reads by name (table.c's registry) is a copy of the piece of
+ *    its name and of the pieces that follow it without a gap; an address the program works out or keeps is
+ *    resolved through the index of the pieces (data_at); and the board serves the cartridge's and the BIOS's
+ *    spaces from them, for the C's reads through the bus (hooks.data_at), with no dump plugged in. The save area
+ *    and the flash's IDs stay the board's.
+ */
+
+#include "ngp/game.h"
+
+#include "ngp/data_assets.h"
+
+#include <setjmp.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+ngp_game_host ngp_game;
+uint64_t ngp_game_interrupts, ngp_game_steps, ngp_game_objects_ended;
+
+/* MAME's m_check_irqs as the core sets it (EI, RETI, a write of the SR); the chip has its own */
+static int check_irqs;
+
+static void (*find(uint32_t address))(void)
+{
+	unsigned low = 0, high = ngp_game_code_count;
+
+	address &= 0xFFFFFFu;
+	while (low < high)
+	{
+		const unsigned middle = (low + high) / 2;
+		if (ngp_game_code[middle].address < address)
+			low = middle + 1;
+		else
+			high = middle;
+	}
+	if (low < ngp_game_code_count && ngp_game_code[low].address == address)
+		return ngp_game_code[low].function;
+	return NULL;
+}
+
+/* The handler at the BIOS's vector, run as the CPU runs it: the SR's IFF to 'level' (or kept, for the NMI),
+   and the SR put back when it returns */
+static void run_handler(uint32_t vector, int level)
+{
+	const uint32_t saved = sr_rest;
+	const uint32_t address = DATA32(0xFFFF00u + vector) & 0xFFFFFFu;
+	void (*handler)(void) = find(address);
+
+	if (!handler)
+	{
+		ngp_game.fault("an interrupt's handler no function starts at", address);
+		return;
+	}
+	uint32_t kept[16];
+	unsigned index;
+
+	/* (the handler pushes the registers it uses and pops them before its RETI: the ones the C keeps as global
+	   variables come back here) */
+	for (index = 0; index < ngp_game_scratch_count && index < 16; index++)
+		kept[index] = *ngp_game_scratch[index];
+	if (level != NGP_TMP95C061_KEEP_IFF)
+		sr_rest = (sr_rest & 0x8FFFu) | ((uint32_t)level << 12);
+	handler();
+	for (index = 0; index < ngp_game_scratch_count && index < 16; index++)
+		*ngp_game_scratch[index] = kept[index];
+	sr_rest = saved;                      /* RETI */
+	check_irqs = 1;
+}
+
+/* ---- the program's data ---- */
+
+#define MAX_TABLE 0x10000u   /* the bytes of a table's copy, at most */
+
+static const uint8_t no_data = 0;
+
+/* The place of a byte of the cartridge's or the BIOS's space in the assets (the board's hooks.data_at) */
+static const uint8_t *assets_at(uint32_t address)
+{
+	return ngp_assets_data_at(address & 0xFFFFFFu);
+}
+
+const uint8_t *data_at(uint32_t address)
+{
+	const uint8_t *found;
+
+	address &= 0xFFFFFFu;
+	if (address >= 0x200000u && address < 0x400000u)
+		found = ngp_cartridge_place(address - 0x200000u);
+	else if (address >= 0x800000u && address < 0xA00000u)
+		found = ngp_cartridge_place(address - 0x800000u + 0x200000u);
+	else
+		found = ngp_assets_data_at(address);
+	if (found)
+		return found;
+	ngp_game.fault("a read of data where the game's assets have none", address);
+	return &no_data;
+}
+
+/* Every table of the registry: a copy of the piece of its name and of the pieces that follow it without a gap.
+   NULL, or what failed */
+static const char *load_tables(void)
+{
+	static char problem[200];
+
+	for (size_t index = 0; index < game_table_count; index++)
+	{
+		const game_table *table = &game_tables[index];
+		uint32_t address;
+		size_t length;
+		uint8_t *copy;
+
+		if (!ngp_assets_piece(table->name, &address, NULL))
+		{
+			snprintf(problem, sizeof(problem), "the program's table %s is no piece of its assets", table->name);
+			return problem;
+		}
+		if (address != table->address)
+		{
+			snprintf(problem, sizeof(problem), "the program's table %s is at %06X in the C and at %06X in its assets",
+				table->name, (unsigned)table->address, (unsigned)address);
+			return problem;
+		}
+		length = ngp_assets_run(address, MAX_TABLE);
+		/* (4 bytes of zeros past it: a wider read of its last element) */
+		copy = malloc(length + 4u);
+		if (!copy)
+		{
+			snprintf(problem, sizeof(problem), "no memory for the program's table %s", table->name);
+			return problem;
+		}
+		memset(copy, 0, length + 4u);
+		for (size_t offset = 0; offset < length; offset++)
+			copy[offset] = *ngp_assets_data_at(address + (uint32_t)offset);
+		*table->data = copy;
+	}
+	return NULL;
+}
+
+const char *ngp_game_load_data(const char *folder)
+{
+	const char *problem = ngp_assets_loaded() ? NULL : ngp_assets_load(folder);
+
+	if (!problem)
+		problem = load_tables();
+	if (problem)
+		return problem;
+	ngp_board.hooks.data_at = assets_at;
+	return NULL;
+}
+
+/* tlcs900_check_irqs, as long as one is pending: 1 when one was taken */
+static int take_interrupts(void)
+{
+	int taken = 0;
+
+	while (check_irqs || ngp_game.chip->check_irqs)
+	{
+		ngp_tmp95c061_irq irq;
+
+		check_irqs = 0;
+		if (!ngp_tmp95c061_pending(ngp_game.chip, (sr_rest >> 12) & 7, &irq))
+		{
+			ngp_game.chip->check_irqs = 0;
+			break;
+		}
+		ngp_game.chip->check_irqs = 0;
+		ngp_tmp95c061_acknowledge(ngp_game.chip, &irq);
+		ngp_game_interrupts++;
+		taken = 1;
+		run_handler(irq.vector, irq.level);
+	}
+	return taken;
+}
+
+void ngp_frame_wait(void)
+{
+	ngp_game_steps++;
+	ngp_game.step();
+	take_interrupts();
+}
+
+/* MAME's core in HALT goes round its loop doing nothing but the check before an instruction: each round with
+   nothing taken is a step of the time */
+void ngp_halt(void)
+{
+	for (;;)
+	{
+		if ((check_irqs || ngp_game.chip->check_irqs) && take_interrupts())
+			return;
+		ngp_game_steps++;
+		ngp_game.step();
+	}
+}
+
+void ngp_swi(unsigned number, uint32_t next)
+{
+	(void)next;
+	run_handler(4u * number, NGP_TMP95C061_KEEP_IFF);
+}
+
+/* EI (the C has set the SR's IFF): MAME's core lets the next instruction run before it checks (its shadow), and
+   the C has ngp_check() after that one */
+void ngp_ei(unsigned level)
+{
+	(void)level;
+	check_irqs = 1;
+}
+
+void ngp_check(void)
+{
+	take_interrupts();
+}
+
+void ngp_reti(void)
+{
+	check_irqs = 1;
+}
+
+void ngp_sr_written(void)
+{
+	check_irqs = 1;
+	take_interrupts();
+}
+
+/* The object loop's call of the object's routine; an object's end (ngp_object_end) comes back out of it */
+static jmp_buf object_loop;
+static int in_object;
+
+void call_code(uint32_t address)
+{
+	void (*routine)(void) = find(address);
+
+	if (!routine)
+	{
+		ngp_game.fault("an object's routine no function starts at", address);
+		return;
+	}
+	if (in_object)
+	{
+		ngp_game.fault("the object loop's call inside an object's routine", address);
+		return;
+	}
+	in_object = 1;
+	if (!setjmp(object_loop))
+		routine();
+	in_object = 0;
+}
+
+void ngp_object_end(void)
+{
+	if (!in_object)
+	{
+		ngp_game.fault("an object's end outside the object loop's call", 0);
+		return;
+	}
+	ngp_game_objects_ended++;
+	longjmp(object_loop, 1);
+}
+
+void ngp_unknown_call(uint32_t address, uint32_t at)
+{
+	(void)at;
+	ngp_game.fault("a call through a register to code no scenario reached", address);
+}
+
+/* The end of a function that returns a value and ends in a switch over a jump through a register's targets:
+   only a target no scenario went to gets here */
+void ngp_trace_function(uint32_t address)
+{
+	if (ngp_game.trace)
+		ngp_game.trace(address);
+}
+
+void unreachable(void)
+{
+	ngp_game.fault("a jump through a register to a target no scenario went to", 0);
+}
+
+void ngp_invalid_jump(uint32_t address)
+{
+	ngp_game.fault("a jump through a register to code no scenario reached", address);
+}
+
+/* LDC's control registers, as MAME's core numbers them: DMAS0-3 at 00-0C, DMAD0-3 at 10-1C (32 bits), DMAC0-3
+   at 20-2C (16 bits), DMAM0-3 at 22-2E (8 bits) */
+uint32_t ngp_control_read32(unsigned number)
+{
+	if (number < 0x10u && !(number & 3))
+		return ngp_game.chip->dmas[number >> 2];
+	if (number < 0x20u && !(number & 3))
+		return ngp_game.chip->dmad[(number - 0x10u) >> 2];
+	ngp_game.fault("a read of a control register the runtime does not have", number);
+	return 0;
+}
+
+uint32_t ngp_control_read16(unsigned number)
+{
+	if (number >= 0x20u && number < 0x30u && !(number & 3))
+		return ngp_game.chip->dmac[(number - 0x20u) >> 2];
+	ngp_game.fault("a read of a control register the runtime does not have", number);
+	return 0;
+}
+
+uint32_t ngp_control_read8(unsigned number)
+{
+	if (number >= 0x20u && number < 0x30u && (number & 3) == 2)
+		return ngp_game.chip->dmam[(number - 0x22u) >> 2];
+	ngp_game.fault("a read of a control register the runtime does not have", number);
+	return 0;
+}
+
+void ngp_control_write32(unsigned number, uint32_t value)
+{
+	if (number < 0x10u && !(number & 3))
+		ngp_game.chip->dmas[number >> 2] = value;
+	else if (number < 0x20u && !(number & 3))
+		ngp_game.chip->dmad[(number - 0x10u) >> 2] = value;
+	else
+		ngp_game.fault("a write of a control register the runtime does not have", number);
+}
+
+void ngp_control_write16(unsigned number, uint32_t value)
+{
+	if (number >= 0x20u && number < 0x30u && !(number & 3))
+		ngp_game.chip->dmac[(number - 0x20u) >> 2] = (uint16_t)value;
+	else
+		ngp_game.fault("a write of a control register the runtime does not have", number);
+}
+
+void ngp_control_write8(unsigned number, uint32_t value)
+{
+	if (number >= 0x20u && number < 0x30u && (number & 3) == 2)
+		ngp_game.chip->dmam[(number - 0x22u) >> 2] = (uint8_t)value;
+	else
+		ngp_game.fault("a write of a control register the runtime does not have", number);
+}
