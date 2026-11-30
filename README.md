@@ -83,6 +83,29 @@ submodules), and says which console it is. Nothing here is a game's: no ROM, no 
   (`translate.py`): each instruction its C, MAME's decode worked out from its bytes at translate time
   (`stage.py`, from 900tbl.hxx's prepare_operands and prefix handlers and 900htbl.hxx's tables) and MAME's
   operation called (`ngp/runtime/src/tlcs900.c`), the same registers, flags, cycles and bus accesses as MAME's core.
+- `xbox/`: the Microsoft Xbox. A game's code is recompiled and decompiled from its XBE on
+  [xboxrecomp](https://github.com/sp00nznet/xboxrecomp)'s runtime, not on arcade-decomp's cores; what is
+  here is what every Xbox game shares: naming the libraries linked into it, reading it with Ghidra, and
+  replacing those libraries at the API the game calls. The tools run from the game's repository and read
+  its `analysis/` (the XBE and xboxrecomp's disassembly) and `symbols/symbols.txt`.
+  - `tools/`: `xdk_symbols.py`, XbSymbolDatabase's scan of the XBE as `symbols/xdk_symbols.json`;
+    `match_libs.py`, the XDK's library code named by matching it against the XDK's own `.lib` files (by
+    bytes, by relocations, by calls in order, by likeness); `lib_boundary.py`, each library's frontier (the
+    functions something outside it reaches, by a call, a jump or a pointer in the XBE's `.data`) and which
+    of them the port already answers; `libraries_out.py`, the traps that take the place of a library's
+    functions once it is out of the build.
+  - `ghidra/`: Ghidra headless as a reading aid: `prepare.py` (the XBE as a flat image and the names known),
+    `XboxSeed.java`, `XboxDecompileAll.java`, `XboxDecompile.java`, `XboxTypes.java` (the project's
+    structures, variables and register arguments given to Ghidra), and `show.py`, `readers.py`,
+    `through.py` to read its C.
+  - `cmake/libraries_out.cmake`: `xbox_libraries_out`, which takes the libraries named out of a game's
+    sources and builds their traps.
+  - `docs/`: `method.md` (from an XBE to C: the checks, the disassembly, the decompiler's rounds, naming,
+    build time, dead ends), `names.md` (naming the libraries), `ghidra.md`, and `libraries.md` (replacing a
+    library at its API, and the port's interface with its backends under it).
+
+  Neither the XDK nor a game is here: the `.lib` files are Microsoft's and are read from a folder of the
+  user's own.
 
 The material read for reference (Sega's manuals, BlastEm's source, the GEMS research) lives in `external/`,
 which git ignores: it is read, never committed.
