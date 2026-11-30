@@ -3,9 +3,9 @@
 """
 Name:        emit.py
 Description: writes the game's functions as C, through the decompiler's writer
-Version:     0.4.1
+Version:     0.5.0
 Created:     26-10-2026
-Modified:    29-11-2026
+Modified:    30-11-2026
 Author:      Sebastian Toyos
 
 The decompiler's FunctionWriter does the work (tools/core/decompiler/emit.py); this gives it the Xbox's
@@ -18,7 +18,9 @@ address the C uses as a value by its name too (ecx = Levels_VA; eax = Levels(lev
 reaches has no name in the C yet. The string instructions' effects and the 64-bit divisions print as the calls of x86.h
 (x86_rep_stos32, x86_udiv64...). A call of a function that stays recompiled goes as the recompiled code
 makes it: the registers it reads in the globals g_eax..., its arguments on the guest's stack
-(x86_call), what it hands back read from the globals after.
+(x86_call), what it hands back read from the globals after. A jump through a table of addresses that the
+value itself indexes is a switch on the value (case 0, case 1...); one whose index is a byte of a table
+of its own still goes by the code's addresses, read from both tables.
 """
 import bisect
 import decimal
@@ -26,7 +28,7 @@ import fractions
 import re
 import struct
 
-from decompiler import cprint, emit
+from decompiler import cprint, emit, structure
 from decompiler.stack import MEMORY_SP
 from v60 import ir
 
@@ -526,6 +528,12 @@ class X86Writer(emit.FunctionWriter):
             return self.recompiled_call(statement.target, statement.return_address, address=statement.address)
         return super().call(statement)
 
+    def node(self, node, depth, last):
+        if isinstance(node, structure.Switch):
+            # (the table is read before the cases are written: a switch in one of them opens its own)
+            self.emitter.open_table(node.value)
+        return super().node(node, depth, last)
+
     def ending(self, end):
         if isinstance(end, ir.TailCall) and end.target in self.emitter.recompiled:
             self.current = end
@@ -626,13 +634,34 @@ class X86Emitter(emit.Emitter):
     def __init__(self, functions, signatures, names, memory_, always, layouts):
         # the one register the whole program shares: the guest's SP, g_esp, where a function's stack stays
         # in memory (stack.MEMORY_SP)
-        super().__init__(functions, signatures, names, (MEMORY_SP,), set(), memory_, always, lambda address: 0)
+        super().__init__(functions, signatures, names, (MEMORY_SP,), set(), memory_, always, self.table_word)
+        self.tables = {}            # a jump table's address -> its entries, for the switches written on
+                                    # their index (disassembler.Program.index_tables, set by decompile.py)
+        self.table = None           # the one of the switch being written (open_table)
         self.register_names = {MEMORY_SP: "g_esp"}
         self.layouts = layouts
         self.saved_locals = True
         self.flow = None
         self.recompiled = set()     # the functions called that stay recompiled (decompile.py)
         self.guest = None           # the game's memory by name (GuestNames, decompile.py)
+
+    def open_table(self, value):
+        """Takes the table of the switch about to be written, whose value is 'value': a word read from a
+        constant plus the index times 4, the constant a table of self.tables; none for any other."""
+        address = value.address if isinstance(value, ir.Load) else None
+        bases = [arg.value & 0xFFFFFFFF for arg in address.args if isinstance(arg, ir.Const)] \
+            if isinstance(address, ir.Op) and address.name == "add" else []
+        self.table = bases[0] if len(bases) == 1 and bases[0] in self.tables else None
+
+    def table_word(self, address):
+        """The core's read32 (emit.switch_index reads a table with it, from its start up to the first word
+        that is no case): the words of the open table, and 0 past its last entry. The program's own words
+        go on there, often with the table of the switch after it, whose cases may be this one's too
+        (StrafeAttackSteeringAdvanceStep's eight tables, of Robotech): read on, they would be cases the
+        original's compare never lets through."""
+        entries = self.tables.get(self.table, ())
+        number = (address - self.table) // 4 if entries else 0
+        return entries[number] if 0 <= number < len(entries) else 0
 
     def restores_current(self, entry):
         return None, None

@@ -3,7 +3,7 @@
 """
 Name:        disassembler.py
 Description: the game's x86 functions decoded: their instructions, where each goes, their jump tables
-Version:     0.3.1
+Version:     0.4.0
 Created:     26-10-2026
 Modified:    30-11-2026
 Author:      Sebastian Toyos
@@ -60,6 +60,7 @@ class Instruction:
     flow: int
     targets: tuple = ()      # where a branch, jump or call goes (a jump table's entries)
     table: int = None        # a jump table's address
+    byte_table: int = None   # and the byte table its index comes from, where it has one (jump_table)
     reads: tuple = ()        # the registers it reads and writes, by Capstone's names, the implied ones too
     writes: tuple = ()       # ("rep stosd": ecx, edi; "cdq": edx): recompiled.py
 
@@ -180,10 +181,11 @@ class Program:
             return
         count = None
         # a sparse switch: the index a byte of a table of its own ("movzx reg, byte ptr [value + bytes]"),
-        # its cases sharing entries; the compare then guards the value
+        # its cases sharing entries; the compare then guards the value. A push may come between the two
+        # (SceneObjectSetVisibilityFlagsRecursive's, of Robotech): it leaves the index as it was
         indexed = None
-        if before and before[-1].mnemonic == "movzx" and len(before[-1].operands) == 2:
-            load = before[-1]
+        load = next((insn for insn in reversed(before[-6:]) if insn.mnemonic != "push"), None)
+        if load is not None and load.mnemonic == "movzx" and len(load.operands) == 2:
             dst, src = load.operands
             if dst.type == X.X86_OP_REG and load.reg_name(dst.reg) == op.index and src.type == X.X86_OP_MEM \
                     and src.size == 1 and src.mem.base != 0 and src.mem.index == 0 and not src.mem.segment:
@@ -208,4 +210,14 @@ class Program:
             return       # a guarded table whose entries leave the function: not one of ours
         if entries:
             instruction.table = op.disp
+            instruction.byte_table = indexed[1] if indexed is not None else None
             instruction.targets = tuple(entries)
+
+    def index_tables(self, entries):
+        """{a jump table's address: its entries, one for each number of its index}, for the tables the
+        functions in 'entries' jump through with the value itself. Not the ones whose index is a byte of a
+        table of its own: a switch on that byte would still need the byte table, which is in the program's
+        code too."""
+        return {instruction.table: instruction.targets for entry in entries
+                for instruction in self.function(entry).instructions.values()
+                if instruction.table is not None and instruction.byte_table is None}

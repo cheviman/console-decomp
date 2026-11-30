@@ -4,9 +4,9 @@
 Name:        x87.py
 Description: how deep the x87's register stack is at each instruction of a function, and which functions
              hand back a value in st(0)
-Version:     0.1.0
+Version:     0.1.1
 Created:     28-10-2026
-Modified:    30-10-2026
+Modified:    30-11-2026
 Author:      Sebastian Toyos
 
 The x87 keeps its values on a stack of eight registers, st(0) its top. In compiled C the stack is empty
@@ -36,11 +36,14 @@ SAME = {"fst", "fist", "fadd", "fsub", "fsubr", "fmul", "fdiv", "fdivr", "fiadd"
         "fstcw", "fldcw", "fnclex", "fclex", "fwait", "wait", "fnop", "ffree", "fnstenv", "fldenv"}
 DEPTH = 8
 
-# The C runtime's x87 helpers (MSVC's "intrinsics"): they take their arguments from the stack and hand
-# their result back in st(0), or in eax for _ftol2, and jump about in code they share, which the walk
-# does not follow; what each takes and leaves is the C runtime's contract.
+# The C runtime's functions the walk does not follow: what each takes from the stack and leaves on it.
+# The x87 helpers (MSVC's "intrinsics") take their arguments from it and hand their result back in st(0),
+# or in eax for _ftol2, and jump about in code they share; theirs is the C runtime's contract. memmove
+# keeps its jump tables among its code, where decoding it in a line stops; followed by all its ways, its
+# tables' indexes bounded by the code before each jump, it has no x87 nor MMX instruction and no call
+# (Robotech's, 829 bytes: 792 of them code and tables, the rest fill; 30-11-2026).
 HELPERS = {"crt_ftol2": (1, 0), "crt_CIacos": (1, 1), "crt_CIasin": (1, 1), "crt_CIpow_default": (2, 1),
-           "crt_CIfmod": (2, 1)}
+           "crt_CIfmod": (2, 1), "crt_memmove": (0, 0)}
 
 
 def change(mnemonic):
