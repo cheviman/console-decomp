@@ -93,6 +93,46 @@ submodules), and says which console it is. Nothing here is a game's: no ROM, no 
   arcade-decomp's IR, MAME's semantics statement for statement, written as C by `emit_c.py` and checked against
   MAME's operation on random states (`lift_check.py`); `function.py` builds each function as the decompiler's
   graph of IR blocks.
+- `x86/`: the decompiler's frontend for 32-bit x86 (Python, on arcade-decomp's `decompiler` and its IR):
+  a game's functions decoded with Capstone (`disassembler.py`: their instructions, where each goes, their
+  jump tables), lifted to IR (`lift.py`, and `x87.py` for the x87's stack of registers), made graphs of blocks
+  with their stack's ins and outs (`function.py`), the processor as the decompiler's passes see it
+  (`profile.py`), the stack's arguments passed as values and a function's frame of locals kept in memory
+  where its addresses are handed on (`arguments.py`), what a function left recompiled reads, writes, takes
+  and drops, read from its machine code (`recompiled.py`), the C writer (`emit.py`), and what a game's own
+  `tools/decompile.py` is built from that is no game's (`driver.py`: the data flow over functions that call
+  recompiled code, their summaries and signatures, the entries the recompiled code calls the decompiled C
+  by). Written in robotech-decomp (Robotech: Battlecry) and moved here as it was: the C it writes for that
+  game is the same byte for byte. It is the processor's, so it is beside `tlcs900/`, but the one program it
+  reads so far is an Xbox game's as [xboxrecomp](https://github.com/sp00nznet/xboxrecomp)'s pipeline leaves
+  it (the XBE, its sections and kernel table from `analysis/default_analysis.json`, the functions of
+  `analysis/disasm/functions.json`), and the C it writes calls the recompiled code as xboxrecomp's runtime
+  does (the register globals, `x86_call`): what of that is the Xbox's is not split off into `xbox/` yet.
+  The driver that says which functions are lifted, the order of the analysis, the names and the files
+  written stays in each game.
+- `xbox/`: the Microsoft Xbox. A game's code is recompiled and decompiled from its XBE on
+  [xboxrecomp](https://github.com/sp00nznet/xboxrecomp)'s runtime, not on arcade-decomp's cores; what is
+  here is what every Xbox game shares: naming the libraries linked into it, reading it with Ghidra, and
+  replacing those libraries at the API the game calls. The tools run from the game's repository and read
+  its `analysis/` (the XBE and xboxrecomp's disassembly) and `symbols/symbols.txt`.
+  - `tools/`: `xdk_symbols.py`, XbSymbolDatabase's scan of the XBE as `symbols/xdk_symbols.json`;
+    `match_libs.py`, the XDK's library code named by matching it against the XDK's own `.lib` files (by
+    bytes, by relocations, by calls in order, by likeness); `lib_boundary.py`, each library's frontier (the
+    functions something outside it reaches, by a call, a jump or a pointer in the XBE's `.data`) and which
+    of them the port already answers; `libraries_out.py`, the traps that take the place of a library's
+    functions once it is out of the build.
+  - `ghidra/`: Ghidra headless as a reading aid: `prepare.py` (the XBE as a flat image and the names known),
+    `XboxSeed.java`, `XboxDecompileAll.java`, `XboxDecompile.java`, `XboxTypes.java` (the project's
+    structures, variables and register arguments given to Ghidra), and `show.py`, `readers.py`,
+    `through.py` to read its C.
+  - `cmake/libraries_out.cmake`: `xbox_libraries_out`, which takes the libraries named out of a game's
+    sources and builds their traps.
+  - `docs/`: `method.md` (from an XBE to C: the checks, the disassembly, the decompiler's rounds, naming,
+    build time, dead ends), `names.md` (naming the libraries), `ghidra.md`, and `libraries.md` (replacing a
+    library at its API, and the port's interface with its backends under it).
+
+  Neither the XDK nor a game is here: the `.lib` files are Microsoft's and are read from a folder of the
+  user's own.
 
 The material read for reference (Sega's manuals, BlastEm's source, the GEMS research) lives in `external/`,
 which git ignores: it is read, never committed.
@@ -133,6 +173,11 @@ which git ignores: it is read, never committed.
 - [x] The TLCS-900/H lifted to arcade-decomp's IR (`tlcs900/lift.py`, `emit_c.py`, `function.py`), checked against
       MAME's operations on random states (`tlcs900/lift_check.py`)
 - [ ] The decompiled TLCS-900/H program, on the runtime's board by frames
+- [x] The x86 frontend (`x86/`), from robotech-decomp: on Robotech: Battlecry it writes the same C as it did
+      in the game's repository (4,380 functions)
+- [ ] The x86 frontend's reader of the program (the XBE) and its calls of the recompiled code apart from the
+      processor's part, in `xbox/`; the rest of a game's `decompile.py` (the analysis' rounds, the writing
+      of the files) shared
 
 ## Using it from a game
 
@@ -149,6 +194,13 @@ A Neo Geo Pocket Color game does the same with `ngp/`: its `CMakeLists.txt` incl
 `game_bios_load` in `game/extract.h`, `game_program` and `game_bios` in `game/data.h`, through
 `md_cartridge_load`, linked with `ngp_cartridge`), sets `NGP_GAME_DATA` to it and `NGP_ARCADE_CORE` to its
 arcade-decomp, and includes `ngp/reference/reference.cmake`, which builds `ngpref`.
+
+An Xbox game puts arcade-decomp's root (`tools/core`) and this repository's (`tools/console`) on Python's
+path, in that order of need (`x86` imports `decompiler` and `v60.ir` from arcade-decomp), and imports the
+frontend as `x86`: `from x86 import arguments, disassembler, driver, emit, function, lift, recompiled`.
+`x86/disassembler.py` reads the game's `analysis/` from where it is itself, `tools/console/x86` of the
+game's repository; `x86/recompiled.py` reads xboxrecomp's `src/kernel/kernel_bridge.c` from a clone beside
+the game's repository. It needs Capstone (`pip install capstone`).
 
 ## Legal
 
