@@ -10,10 +10,10 @@ Modified:    29-11-2026
 Author:      Sebastian Toyos
 
 A game's tools call write_check() with its program's bytes, its instructions and the register bank each runs in;
-it writes a C program (lift_check.c) that, for up to SAMPLES instructions of each form (the mnemonic, the
-operands' kinds and the width), runs the lifted C and the stage's on STATES random states of the CPU (every
-register of every bank, the SR's flags, F'), with the same memory (a byte at an address is a hash of it until
-written), and compares every register, the SR, F', the PC and every byte written with its address, in order. The
+it writes a C program (lift_check.c) that, for up to SAMPLES instructions of each form in each bank (the mnemonic,
+the operands' kinds and the width, a shift's constant count, an operation of a register with itself), runs the
+lifted C and the stage's on STATES random states of the CPU (every register of every bank, the SR's flags, F'),
+with the same memory (a byte at an address is a hash of it until written), and compares every register, the SR, F', the PC and every byte written with its address, in order. The
 run prints each instruction that differs and how, and the counts; it builds with console-decomp's runtime
 (ngp/tlcs900.h, src/tlcs900.c). What it writes holds the game's code: nothing of it may be redistributed.
 """
@@ -109,6 +109,7 @@ static void random_cpu(tlcs900_t *c, uint32_t pc, unsigned bank)
 	c->xssp.d = 0x6000 + (next_random() & 0xFFE);
 	c->xnsp.d = c->xssp.d;
 	c->sr.w.l = (uint16_t)(0xF800 | (bank << 8) | (next_random() & 0xFF));
+	c->regbank = (int)bank;
 	c->f2.w.l = (uint16_t)(next_random() & 0xFF);
 	c->pc.d = pc;
 	c->read8 = bus_read;
@@ -157,8 +158,9 @@ static int compare(uint32_t pc, const char *text, const tlcs900_t *lifted, const
 
 
 def write_check(read_byte, instructions, banks, out):
-	"""Write 'out' (a C file) for the forms of 'instructions' ({address: length}), each in banks[address] (0 when
-	not given). Return (the forms, the instructions checked, [(address, what the lift does not do)])."""
+	"""Write 'out' (a C file) for the forms of 'instructions' ({address: length}), each in banks[address]. Return
+	(the forms, a form in two banks being two; the addresses of the instructions checked; [(address, what the
+	lift does not do)]). A missing bank raises: a guess could be another bank than the C's."""
 	tables = load_tables()
 	image = bytearray(0x1000000)
 	for address, length in instructions.items():
@@ -170,15 +172,22 @@ def write_check(read_byte, instructions, banks, out):
 		instruction = dis.decode(memory, address)
 		if instruction.flow != dis.FLOW_NORMAL:
 			continue
-		key = (instruction.mnemonic, instruction.size,
-		       tuple((operand.mode, operand.form, operand.size) for operand in instruction.operands))
+		# (the lift writes the bank's own registers: each form in each bank it runs in)
+		key = (banks[address], instruction.mnemonic, instruction.size,
+		       tuple((operand.mode, operand.form, operand.size) for operand in instruction.operands),
+		       # (a shift by a constant is C of its own for each count: lift.shifted)
+		       instruction.operands[0].value if instruction.mnemonic in lift.SHIFTS
+		       and instruction.operands[0].mode == "immediate" else None,
+		       # (and so is an operation of a register with itself: lift.cleared)
+		       len(instruction.operands) == 2 and instruction.operands[0].mode == "register"
+		       and instruction.operands[0].text == instruction.operands[1].text)
 		if len(forms[key]) < SAMPLES:
 			forms[key].append(instruction)
-	functions, calls, unsupported = [], [], []
+	functions, calls, checked, unsupported = [], [], [], []
 	for key, samples in sorted(forms.items(), key=lambda item: str(item[0])):
 		for instruction in samples:
 			address = instruction.address
-			bank = banks.get(address, 0)
+			bank = banks[address]
 			lifter = lift.Lifter(bank)
 			try:
 				if not lift.lift_data(lifter, instruction):
@@ -197,6 +206,7 @@ def write_check(read_byte, instructions, banks, out):
 			functions.append(f"static void staged_{address:06X}(tlcs900_t *c)\n{{\n"
 			                 + "".join(f"\t{line}\n" for line in stage.lines) + "}\n")
 			text = instruction.text.replace("\\", "\\\\").replace('"', '\\"')
+			checked.append(address)
 			calls.append(f"\tcheck_one(0x{address:06X}, \"{text}\", {bank}, lifted_{address:06X}, staged_{address:06X});")
 	main = r"""
 static void check_one(uint32_t pc, const char *text, unsigned bank, void (*lifted)(tlcs900_t *), void (*staged)(tlcs900_t *))
@@ -226,4 +236,4 @@ int main(void)
 }
 """ % (STATES, "\n".join(calls), len(calls))
 	Path(out).write_text(PRELUDE + "\n" + "\n".join(functions) + main, encoding="utf-8", newline="\n")
-	return len(forms), len(calls), unsupported
+	return len(forms), checked, unsupported

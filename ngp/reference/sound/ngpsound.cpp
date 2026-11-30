@@ -236,12 +236,15 @@ void decompiled_trace(uint16_t address, uint64_t time)
 		std::fprintf(g_sound_trace, "%04X %llu\n", unsigned(address), (unsigned long long)time);
 }
 
+// The present: while the Z80 runs, its block's or its instruction's. Else it is the console's, for what the
+// TLCS-900/H does to the chips (ns_psg_write). The models' Z80s may be ahead of that time (they stop only at the top
+// of the main loop), but a write of the TLCS-900/H's is not
 uint64_t now()
 {
 	if (g_decompiled)
 		return g_running ? g_decompiled->now() : g_time;
 	if (g_model.on)
-		return board_time(g_running ? g_model.access : g_model.clock);
+		return g_running ? board_time(g_model.access) : g_time;
 	return g_running ? g_slice_start + uint64_t(g_z80->cycles_done()) * kZ80Period : g_time;
 }
 
@@ -856,6 +859,12 @@ extern "C" uint32_t ns_mix_rate(void)
 extern "C" uint64_t ns_z80_cycles(void)
 {
 	return g_decompiled ? g_decompiled->cycles() : g_z80_cycles;
+}
+
+extern "C" void ns_t6w28_state(ngp_t6w28 *chip, uint64_t *made)
+{
+	*chip = g_runtime_t6w28;
+	*made = g_t6w28_samples.made;
 }
 
 extern "C" void ns_state_skip(unsigned first, unsigned last)

@@ -35,12 +35,19 @@
  *    coverage.py reads). The core reads its instructions through the same space as its data: its RDOP marks
  *    them (tlcs900.cpp's one change), and they are left out. --handover writes what the program takes from what
  *    the BIOS left when it started the cartridge (handover.hxx): the bytes it reads before writing them, the BIOS's
- *    code it goes on entering, and the BIOS's writes from power on to then. --boot puts the BIOS's boot in C
+ *    code it goes on entering, and the BIOS's writes from power on to then; --handover-state the console's memories
+ *    there, for a build of the game with no BIOS to start from, and --handover-run its time and the runtime's chips
+ *    as text (ngp/handover_values.h), to compare that build's with. --boot puts the BIOS's boot in C
  *    (ngp/bios.h) in place of what the BIOS left at the hand-over, and writes how it differs from it (boot.hxx);
  *    --bus-hashes writes a hash a frame of the program's bus: every byte the TMP95C061 fetches, reads or
  *    writes, with its address, so that a run with --boot can be compared with one without it. --watch FIRST LAST
  *    FILE writes every write of the TMP95C061 to those bytes (hexadecimal), with the frame and the instruction's PC,
- *    and with --watch-reads every read too: a watch of the RAM while a scenario plays. Built as ngpref_translated
+ *    and with --watch-reads every read too: a watch of the RAM while a scenario plays. --copied-code PC TO LENGTH,
+ *    again for each, names the instructions that copy code of the program to the work RAM: a byte whose last write
+ *    was one of those copies' is hashed as 0 in the state, as the decompiled C has it (ngp/copies.h).
+ *    --power-off PC, again for each, names the instructions where the console goes off for the decompiled C (its
+ *    host does that part): the frame in which the first one ran after the hand-over is printed at the end, as the
+ *    C's is, and the run goes on. Built as ngpref_translated
  *    (NGP_TRANSLATED, with the game's program translated to C), --check-translated FILE runs the translation beside
  *    MAME's core an instruction at a time and writes where they differ (translated.hxx); --run-translated runs MAME's
  *    core to the hand-over (the cartridge's first instruction) and from there the translated program alone as the
@@ -59,14 +66,20 @@
  *    and input lines, and after every instruction the same cycles; every read, the interrupt each check takes
  *    (its vector, the PC and the IFF), the micro DMA's cycles and bus bytes (MAME's reads replayed), and after
  *    every step the timers, the A/D, the lines, the requests and port A's writes are compared, and every
- *    register at the end of every frame. The TMP95C061 is built in zeroed memory, as MAME's constructors and
- *    device_reset leave some of the core's members unset.
+ *    register at the end of every frame. An input that comes while MAME's has done part of a step, a register's write
+ *    or a micro DMA that the runtime's has not is compared when both have (part_begin). --chips-wrong KIND N checks
+ *    that comparison: the runtime's chip, and nothing else, goes wrong once, and the run must say so. KIND is what
+ *    is counted up to N: step (a timer's count is wrong only as the chips are compared after a step), input (the
+ *    same, as they are compared after a part that an input came in), port (a write of port A is left out), or
+ *    level (an input that came in such a part reaches it with the opposite state). The TMP95C061 is built in zeroed
+ *    memory, as MAME's constructors and device_reset leave some of the core's members unset.
  */
 #include "emu.h"
 #include "tmp95c061.h"
 
 #include "game/data.h"
 #include "game/extract.h"
+#include "ngp/copies.h"
 #include "ngp/script.h"
 #include "ngp/machine.h"
 #include "ngpsound.h"
@@ -74,6 +87,7 @@
 #include "ngp/k2ge.h"
 #include "ngp/tmp95c061.h"
 #include "ngp/bios.h"
+#include "ngp/handover_values.h"
 #include "ngp/frames.h"
 #include "ngp/console.h"
 
@@ -93,6 +107,7 @@ bool g_runtime_board_on = false;       // the hand-over is past: the runtime's b
 #include <functional>
 struct handover_reached {};            // MAME's core is stopped before the cartridge's first instruction
 struct frames_done {};                 // the program's steps ended the frames asked for
+struct powered_off {};                 // the decompiled C's console went off
 bool g_fn_run = false;
 // --run-decompiled (decompiled.hxx, ngpref_decompiled): the game's decompiled C from the hand-over on, likewise
 bool g_dc_run = false;
@@ -199,6 +214,10 @@ public:
 
 	// The runtime's registers (ngp/tmp95c061.h) against MAME's, at the end of a frame
 	void compare_registers(uint64_t frame);
+
+	// The chips' state compared, after something that both of them have done: 'step' of the time, or with an input
+	// that came before the runtime's had done it (--chips-wrong can go wrong here)
+	void compare_after(const char *where, bool step, bool input_came);
 
 	// --timing frames: whether the core is in HALT, whether it has interrupts to check before its next
 	// instruction, and a step of a wait: the A/D, the timers and the micro DMA run for 'cycles' (as after an
@@ -427,6 +446,30 @@ void watch(char kind, uint32_t address, uint8_t data)
 	g_watch << text;
 }
 
+// --copied-code: which of its copies wrote each byte of the work RAM last (ngp/copies.h). The instruction that runs
+// is g_running_pc from its start (on_instruction) to its end (tlcs900_handle_ad, the first thing MAME's core does
+// after it): an interrupt's pushes, before the next one, and the micro DMA's writes, after it, are no instruction's.
+// With --run-decompiled it is followed up to the hand-over, where the C's copies take over
+ngp_copy_marks g_copy_marks = {};
+uint32_t g_running_pc = NGP_COPY_NO_PC;
+bool g_copy_marking = true;
+
+void copy_mark(uint32_t pc, uint32_t address)
+{
+	if (g_copy_marking && !g_machine.m_side_effects_disabled)
+		ngp_copy_marks_write(&g_copy_marks, &ngp_code_copies, pc, address);
+}
+
+// At the hand-over, before the cartridge's first instruction: nothing of the cartridge's code has run, so a copy
+// before it is another's, and the C's start (--run-decompiled, --handover-state) would not have it
+void copies_at_handover()
+{
+	static bool checked = false;
+	if (!checked && (ngp_code_copies.total || ngp_copy_marks_bytes(&g_copy_marks)))
+		throw std::runtime_error("--copied-code: a copy was made, or begun, before the hand-over");
+	checked = true;
+}
+
 uint8_t bus_r8(offs_t address)
 {
 	const uint8_t data = ngp_read8(address);
@@ -448,6 +491,8 @@ void bus_w8(offs_t address, uint8_t data)
 	bus_hash(1, uint32_t(address), data);
 	watch('W', uint32_t(address), data);
 	tl_record('W', uint32_t(address), data);
+	if (ngp_code_copies.count)
+		copy_mark(g_running_pc, uint32_t(address));
 	ngp_write8(address, data);
 }
 
@@ -497,6 +542,57 @@ void note_cpu_unlike(uint64_t &count, const std::string &what)
 {
 	if (!count++ && g_cpu_first_unlike.empty())
 		g_cpu_first_unlike = what;
+}
+
+// MAME's chip does a step of the time (its timers), a write of one of its registers or a micro DMA first, and then
+// the runtime's does it. In between, MAME's is ahead, and it can reach the Z80 from there (port A's TO3 is the Z80's
+// IRQ; a micro DMA can write to the board): the sound side then runs, and the Z80's program can raise or clear
+// INT5. Both chips take that input there. What they hold can only be compared when both are done: the comparison is
+// put off until then, never left out, and counted. (In the middle, it would also empty the lists of the ports'
+// writes, with MAME's write in one and the runtime's still to come in the other.)
+enum chip_part { PART_STEP, PART_WRITE, PART_DMA, PART_NONE };
+
+struct parts_with_inputs
+{
+	uint64_t inputs, parts;            // how many inputs came in them, and how many parts had any
+};
+
+parts_with_inputs g_put_off[PART_NONE] = {};
+chip_part g_part = PART_NONE;
+uint64_t g_part_inputs = 0;
+
+// (a write inside a micro DMA is part of that one: false, and its end does nothing)
+bool part_begin(chip_part part)
+{
+	if (g_part != PART_NONE)
+		return false;
+	g_part = part;
+	g_part_inputs = 0;
+	return true;
+}
+
+// Both chips have done the part that part_begin said it began: whether any input came in it
+bool part_end(bool began)
+{
+	if (!began)
+		return false;
+	const bool came = g_part_inputs != 0;
+	if (came)
+	{
+		g_put_off[g_part].inputs += g_part_inputs;
+		g_put_off[g_part].parts++;
+	}
+	g_part = PART_NONE;
+	return came;
+}
+
+// --chips-wrong KIND N: what the runtime's chip gets wrong, once, at the N-th place of that kind
+std::string g_chips_wrong;
+uint64_t g_chips_wrong_number = 0, g_chips_wrong_places = 0;
+
+bool chips_wrong(const char *kind)
+{
+	return g_chips_wrong == kind && ++g_chips_wrong_places == g_chips_wrong_number;
 }
 
 // The host's bus hooks: the bytes of MAME's micro DMA, replayed by ngp_tmp95c061_dma; a read takes MAME's
@@ -561,7 +657,7 @@ void runtime_port_write(unsigned port, uint8_t data)
 			ngp_port_a(data);
 		return;
 	}
-	if (port == NGP_TMP95C061_PORT_A)
+	if (port == NGP_TMP95C061_PORT_A && !chips_wrong("port"))
 		g_runtime_port_writes.push_back({ port, data });
 }
 
@@ -657,6 +753,16 @@ void reference_cpu::compare_beside(const char *where)
 		g_cpu_states_unlike++;
 }
 
+void reference_cpu::compare_after(const char *where, bool step, bool input_came)
+{
+	const bool wrong = (step && chips_wrong("step")) || (input_came && chips_wrong("input"));
+	if (wrong)
+		g_runtime_cpu.timer_pre ^= 8;
+	compare_beside(where);
+	if (wrong)
+		g_runtime_cpu.timer_pre ^= 8;
+}
+
 void reference_cpu::execute_set_input(int line, int state)
 {
 	const int runtime_line = line == TLCS900_NMI ? NGP_TMP95C061_NMI : line == TLCS900_INT0 ? NGP_TMP95C061_INT0
@@ -674,7 +780,9 @@ void reference_cpu::execute_set_input(int line, int state)
 		return;
 	}
 #endif
-	const int released = runtime_line < 0 ? 0 : ngp_tmp95c061_set_input(&g_runtime_cpu, runtime_line, state == ASSERT_LINE);
+	const bool opposite = g_part != PART_NONE && chips_wrong("level");
+	const int released = runtime_line < 0 ? 0
+		: ngp_tmp95c061_set_input(&g_runtime_cpu, runtime_line, (state == ASSERT_LINE) != opposite);
 	if (runtime_line < 0)
 		g_runtime_cpu.check_irqs = 1;
 	const int kept = m_halted;
@@ -684,13 +792,17 @@ void reference_cpu::execute_set_input(int line, int state)
 	m_halted = mame_released ? 0 : kept;
 	if (known && released != (mame_released ? 1 : 0))
 		note_cpu_unlike(g_cpu_states_unlike, "an input: HALT released by one chip and not the other");
-	compare_beside("an input");
+	if (g_part != PART_NONE)
+		g_part_inputs++;               // (compared at the end of the part)
+	else
+		compare_beside("an input");
 }
 
 // The first of the four after an instruction: --check-translated compares it here, before the A/D's end can set
 // check_irqs (translated.hxx)
 void reference_cpu::tlcs900_handle_ad()
 {
+	g_running_pc = NGP_COPY_NO_PC;
 	tl_end();
 	if (g_frames_now && !g_passing_time)
 		return;                        // frame timing: an instruction takes no time
@@ -704,9 +816,11 @@ void reference_cpu::tlcs900_handle_timers()
 		compare_beside("an instruction");
 		return;
 	}
+	const bool began = part_begin(PART_STEP);
 	tmp95c061_device::tlcs900_handle_timers();
 	ngp_tmp95c061_run(&g_runtime_cpu, m_cycles);
-	compare_beside("an instruction");
+	const bool input_came = part_end(began);
+	compare_after(input_came ? "a step with an input in it" : "an instruction", true, input_came);
 }
 
 void reference_cpu::tlcs900_check_hdma()
@@ -721,6 +835,7 @@ void reference_cpu::tlcs900_check_hdma()
 	const int kept = m_cycles;
 	g_mame_hdma_bus.clear();
 	g_hdma_recording = true;
+	const bool began = part_begin(PART_DMA);
 	tmp95c061_device::tlcs900_check_hdma();
 	g_hdma_recording = false;
 	g_runtime_hdma_bus.clear();
@@ -730,7 +845,8 @@ void reference_cpu::tlcs900_check_hdma()
 		note_cpu_unlike(g_cpu_dma_unlike, "the micro DMA: the cycles or the bus's bytes");
 	if (cycles > 0)
 		g_cpu_dma_moves++;
-	compare_beside("the micro DMA");
+	const bool input_came = part_end(began);
+	compare_after(input_came ? "a micro DMA with an input in it" : "the micro DMA", false, input_came);
 }
 
 void reference_cpu::tlcs900_check_irqs()
@@ -806,9 +922,12 @@ void internal_write(uint32_t address, uint8_t data)
 		return;
 	}
 	const address_map::entry *entry = g_internal[address];
+	const bool began = part_begin(PART_WRITE);
 	if (entry && entry->write)
 		entry->write(address - entry->start, data);
 	runtime_internal_write(address, data);
+	if (part_end(began))
+		g_cpu->compare_after("a register's write with an input in it", false, true);
 }
 
 // The sound side, at the present
@@ -962,7 +1081,11 @@ void script_poke(void *context, uint32_t address, uint8_t value)
 {
 	(void)context;
 	if (address >= 0x4000 && address < 0x7000)
+	{
+		if (ngp_code_copies.count)
+			copy_mark(NGP_COPY_NO_PC, address);
 		ngp_board.main_ram[address - 0x4000] = value;
+	}
 	else if (address >= 0x7000 && address < 0x8000)
 		ngp_board.sound_ram[address - 0x7000] = value;
 }
@@ -1048,14 +1171,43 @@ void end_jump(uint32_t pc)
 [[noreturn]] void decompiled_run();
 void decompiled_sound_use();
 
+// --handover-run: the time and the runtime's chips before the cartridge's first instruction runs, once
+std::string g_handover_run_path;
+bool g_handover_run_done = false;
+
+void handover_run()
+{
+	if (g_handover_run_done || g_handover_run_path.empty())
+		return;
+	g_handover_run_done = true;
+	ngp_t6w28 t6w28;
+	uint64_t samples = 0;
+	ns_t6w28_state(&t6w28, &samples);
+	if (!ngp_write_handover_values(g_handover_run_path.c_str(), now(), g_next_second, &g_runtime_cpu, &t6w28, samples))
+		throw std::runtime_error("the hand-over's run cannot be written to " + g_handover_run_path);
+}
+
 // --banks: the register banks (the SR's RFP) each instruction ran with from the hand-over on (--timing frames),
 // by address: bit n for bank n
 bool g_record_banks = false;
 std::unordered_map<uint32_t, uint8_t> g_banks;
 
+// --power-off: the instructions where the console goes off, and the first of them run from the hand-over on
+std::set<uint32_t> g_power_off;
+bool g_handed_over = false;
+uint64_t g_power_off_frame = 0;       // the frame that was running, or 0
+uint32_t g_power_off_pc = 0;
+
 void on_instruction(offs_t pc)
 {
 	pc &= 0xffffff;
+	if (pc == g_entry)
+	{
+		g_handed_over = true;
+		copies_at_handover();
+		handover_state();
+		handover_run();
+	}
 	// --timing frames: MAME's core is stopped before the cartridge's first instruction runs (caught in
 	// run_cpu_until), where the frame timing begins
 	if (g_frame_timing && !g_frames_now && pc == g_entry)
@@ -1067,7 +1219,12 @@ void on_instruction(offs_t pc)
 	if (g_record_banks && g_frames_now)     // (from the hand-over: the BIOS's boot runs in its own banks)
 		g_banks[pc] |= uint8_t(1u << ((g_cpu->sr_now() >> 8) & 3));
 	g_instructions++;
-	g_instruction_pc = pc;
+	g_instruction_pc = g_running_pc = pc;
+	if (!g_power_off.empty() && g_handed_over && !g_power_off_frame && g_power_off.count(pc))
+	{
+		g_power_off_frame = g_frame;
+		g_power_off_pc = pc;
+	}
 	if (g_pending_jump.waiting)
 		end_jump(pc);
 	if (g_record_jumps)
@@ -1328,6 +1485,15 @@ uint64_t state_hash()
 		TLCS900_XDE2, TLCS900_XHL2, TLCS900_XWA3, TLCS900_XBC3, TLCS900_XDE3, TLCS900_XHL3, TLCS900_XIX,
 		TLCS900_XIY, TLCS900_XIZ, TLCS900_XNSP, TLCS900_XSSP };
 	uint64_t hash = 0xcbf29ce484222325ull;
+	// (--copied-code: the bytes the copies left are 0. From the hand-over on with --run-decompiled there are none of
+	// the original's, and the C has left its zeros)
+	uint8_t taken[sizeof(ngp_board.main_ram)];
+	const uint8_t *ram = ngp_board.main_ram;
+	if (ngp_code_copies.count)
+	{
+		ngp_copy_marks_take(&g_copy_marks, ngp_board.main_ram, taken);
+		ram = taken;
+	}
 	// (--state-skip, the comparison with the decompiled C: no CPU's registers, which the C keeps in its variables)
 	for (int index : registers)
 	{
@@ -1344,11 +1510,11 @@ uint64_t state_hash()
 	{
 		// --state-skip: the work RAM but FIRST-LAST (the stack, which the decompiled program keeps in its C)
 		const size_t first = g_state_skip_first - 0x4000, after = g_state_skip_last + 1 - 0x4000;
-		hash = fnv(hash, ngp_board.main_ram, first);
-		hash = fnv(hash, ngp_board.main_ram + after, sizeof(ngp_board.main_ram) - after);
+		hash = fnv(hash, ram, first);
+		hash = fnv(hash, ram + after, sizeof(ngp_board.main_ram) - after);
 	}
 	else
-		hash = fnv(hash, ngp_board.main_ram, sizeof(ngp_board.main_ram));
+		hash = fnv(hash, ram, sizeof(ngp_board.main_ram));
 	if (g_sound_skip_first <= g_sound_skip_last)
 	{
 		hash = fnv(hash, ngp_board.sound_ram, g_sound_skip_first);
@@ -1360,7 +1526,7 @@ uint64_t state_hash()
 	hash = fnv(hash, g_runtime_board_on ? g_runtime_k2ge : nv_memory(), 0x4000);
 	hash = fnv(hash, ngp_board.save, 0x4000);
 	hash = fnv(hash, &ngp_board.flash_writes, sizeof(ngp_board.flash_writes));
-	return hash;
+	return ngp_copies_hash(&ngp_code_copies, hash);
 }
 
 std::vector<uint8_t> g_picture(size_t(NV_WIDTH) * NV_HEIGHT * 3);
@@ -1534,11 +1700,13 @@ int main(int argc, char **argv)
 	const char *usage =
 		"usage: ngpref [--frames N] [--script FILE] [--rom FOLDER] [--bios FOLDER] [--nvram FILE] [--save-nvram FILE]"
 		" [--rtc YYYYMMDDhhmmss] [--hashes FILE] [--trace FILE] [--banks FILE] [--jumps FILE] [--rom-reads FILE]"
-		" [--dump FRAME ... --dump-dir DIR]"
+		" [--dump FRAME ... --dump-dir DIR] [--chips-wrong KIND N]"
 		" [--video-hashes FILE] [--video-dump FRAME ... --video-dir DIR] [--sound-hashes FILE] [--sound-wav FILE]"
-		" [--sound-trace FILE] [--log FILE [--log-frames FIRST LAST]] [--handover FILE] [--boot FILE]"
+		" [--sound-trace FILE] [--log FILE [--log-frames FIRST LAST]] [--handover FILE] [--handover-state FILE]"
+		" [--handover-run FILE] [--boot FILE]"
 		" [--bus-hashes FILE] [--watch FIRST LAST FILE [--watch-reads]]"
-		" [--check-translated FILE | --run-translated] [--bus-data-only] [--state-skip FIRST LAST]\n";
+		" [--check-translated FILE | --run-translated] [--bus-data-only] [--state-skip FIRST LAST]"
+		" [--copied-code PC TO LENGTH ...] (again for each copy) [--power-off PC ...] (again for each)\n";
 	std::string rom_folder = "rom", bios_folder, nvram_path, save_nvram_path, script_path;
 	std::string sound_timing_path;
 	std::string hashes_path, trace_path, banks_path, dump_folder = ".", video_hashes_path, video_folder = ".";
@@ -1592,6 +1760,10 @@ int main(int argc, char **argv)
 			rom_reads_path = argv[++index];
 		else if (option == "--handover" && has_value)
 			handover_path = argv[++index];
+		else if (option == "--handover-state" && has_value)
+			g_handover_state_path = argv[++index];
+		else if (option == "--handover-run" && has_value)
+			g_handover_run_path = argv[++index];
 		else if (option == "--boot" && has_value)
 			boot_path = argv[++index];
 		else if (option == "--bus-hashes" && has_value)
@@ -1620,6 +1792,17 @@ int main(int argc, char **argv)
 		}
 		else if (option == "--watch-reads")
 			g_watch_reads = true;
+		else if (option == "--chips-wrong" && index + 2 < argc)
+		{
+			g_chips_wrong = argv[++index];
+			g_chips_wrong_number = std::strtoull(argv[++index], nullptr, 10);
+			if ((g_chips_wrong != "step" && g_chips_wrong != "input" && g_chips_wrong != "port"
+				&& g_chips_wrong != "level") || !g_chips_wrong_number)
+			{
+				std::cerr << "--chips-wrong takes step, input, port or level, and a number from 1 on\n";
+				return 1;
+			}
+		}
 		else if (option == "--sound-timing" && has_value)
 			sound_timing_path = argv[++index];
 		else if (option == "--sound-state-skip" && index + 2 < argc)
@@ -1641,6 +1824,28 @@ int main(int argc, char **argv)
 				std::cerr << "--state-skip takes two addresses of the work RAM (4000-6FFF), the first not above the last\n";
 				return 1;
 			}
+		}
+		else if (option == "--copied-code" && index + 3 < argc)
+		{
+			if (const char *problem = ngp_copies_add(&ngp_code_copies, argv[index + 1], argv[index + 2], argv[index + 3]))
+			{
+				std::cerr << "--copied-code " << problem << ": " << argv[index + 1] << ' ' << argv[index + 2] << ' '
+					<< argv[index + 3] << '\n';
+				return 1;
+			}
+			index += 3;
+		}
+		else if (option == "--power-off" && has_value)
+		{
+			char *end;
+			const char *text = argv[++index];
+			const unsigned long pc = std::strtoul(text, &end, 16);
+			if (end == text || *end || pc > 0xffffff)
+			{
+				std::cerr << "--power-off takes an instruction's address, in hexadecimal\n";
+				return 1;
+			}
+			g_power_off.insert(uint32_t(pc));
 		}
 		else if (option == "--bus-data-only")
 			g_bus_data_only = true;
@@ -1674,6 +1879,15 @@ int main(int argc, char **argv)
 			g_dc_sound = true;
 		else if (option == "--assets" && has_value)
 			g_dc_assets = argv[++index];
+		else if (option == "--copied-code-wrong" && index + 2 < argc)
+		{
+			if (!ngp_game_take_wrong_copy(argv[index + 1], argv[index + 2]))
+			{
+				std::cerr << "--copied-code-wrong takes a copy's number, 1 the first, and missing or late\n";
+				return 1;
+			}
+			index += 2;
+		}
 #endif
 		else if (option == "--log" && has_value)
 			log_path = argv[++index];
@@ -1707,6 +1921,25 @@ int main(int argc, char **argv)
 	{
 		std::cerr << "--run-functions runs the program's functions with --timing frames, from the hand-over: not with "
 			"--run-translated, --check-translated or --boot\n";
+		return 1;
+	}
+#ifdef NGP_DECOMPILED
+	if (ngp_game_wrong_copy.number && !g_dc_run)
+	{
+		std::cerr << "--copied-code-wrong is for --run-decompiled's copies\n";
+		return 1;
+	}
+#endif
+	if (!g_power_off.empty() && (g_tr_run || g_fn_run))
+	{
+		std::cerr << "--power-off follows the instructions MAME's core runs: not with --run-translated or "
+			"--run-functions\n";
+		return 1;
+	}
+	if (ngp_code_copies.count && (g_tr_run || g_fn_run))
+	{
+		std::cerr << "--copied-code follows the instructions MAME's core runs: not with --run-translated or "
+			"--run-functions\n";
 		return 1;
 	}
 	if (g_tr_run && (g_tl_check || g_boot))
@@ -1914,6 +2147,10 @@ int main(int argc, char **argv)
 	{
 		frame = frames;                // --run-functions: the program's steps ended the frames
 	}
+	catch (const powered_off &)
+	{
+		frame = g_frame - 1;           // --run-decompiled: the last frame that ended
+	}
 	catch (const std::exception &error)
 	{
 		// (once the program's functions or the decompiled C own the run, the frame is theirs: g_frame)
@@ -1956,7 +2193,15 @@ int main(int argc, char **argv)
 		std::cout << " (the first: " << g_cpu_first_unlike << ')';
 	std::cout << '\n'
 		<< "runtime TMP95C061: " << g_cpu_irqs_taken << " interrupts taken, " << g_cpu_dma_moves
-		<< " micro DMA moves\n";
+		<< " micro DMA moves\n"
+		<< "runtime TMP95C061, inputs compared when both chips were done: " << g_put_off[PART_STEP].inputs << " in "
+		<< g_put_off[PART_STEP].parts << " steps, " << g_put_off[PART_WRITE].inputs << " in "
+		<< g_put_off[PART_WRITE].parts << " register writes, " << g_put_off[PART_DMA].inputs << " in "
+		<< g_put_off[PART_DMA].parts << " micro DMAs\n";
+	if (g_chips_wrong_number)
+		std::cout << "the runtime's TMP95C061 was asked to go wrong (--chips-wrong " << g_chips_wrong << ' '
+			<< g_chips_wrong_number << "): " << (g_chips_wrong_places >= g_chips_wrong_number ? "it did"
+			: "it did not") << ", of " << g_chips_wrong_places << " places\n";
 	tl_summary();
 	tr_summary();
 	functions_summary();
@@ -1964,6 +2209,43 @@ int main(int argc, char **argv)
 	if (g_frame_timing)
 		std::cout << "frame timing: " << g_frame_waits_taken << " frame waits taken, " << g_frame_steps
 			<< " steps of time\n";
+	uint64_t power_off_frame = g_power_off_frame;
+#ifdef NGP_DECOMPILED
+	if (g_dc_run)
+		power_off_frame = ngp_game_power_off_frame;
+#endif
+	if (g_dc_run || !g_power_off.empty())       // (the original's is followed only with the option)
+		std::cout << "power off: " << (power_off_frame ? "frame " + std::to_string(power_off_frame) : "none") << '\n';
+	if (!g_dc_run && g_power_off_frame)
+		std::cout << "  its first instruction: " << std::hex << std::uppercase << g_power_off_pc << std::dec
+			<< std::nouppercase << '\n';
+	char copies[NGP_COPIES_TEXT];
+	ngp_copies_option_text(&ngp_code_copies, copies, sizeof(copies));
+	std::cout << "copied code: " << copies << '\n';
+	if (ngp_code_copies.count || g_dc_run)         // (the original's are followed only with the option)
+	{
+		ngp_copies_made_text(&ngp_code_copies, copies, sizeof(copies));
+		std::cout << "copies of code made: " << copies << '\n';
+	}
+	if (ngp_code_copies.count && g_copy_marking)
+	{
+		for (unsigned copy = 0; copy < ngp_code_copies.count; copy++)
+		{
+			std::snprintf(copies, sizeof(copies), "  by %06X: %" PRIu64 " copies, %" PRIu64
+				" times one of their bytes was written by something else", unsigned(ngp_code_copies.copy[copy].pc),
+				g_copy_marks.times[copy], g_copy_marks.put_back[copy]);
+			std::cout << copies << (g_copy_marks.next[copy] ? " (and one is not whole)\n" : "\n");
+		}
+		std::cout << "bytes of copies, hashed as 0 in the last frame: " << ngp_copy_marks_bytes(&g_copy_marks) << '\n';
+		if (g_copy_marks.unlike)
+		{
+			std::snprintf(copies, sizeof(copies), "--copied-code is not what those instructions do: %" PRIu64
+				" of their writes are no such copy (the first at %06X)", g_copy_marks.unlike,
+				unsigned(g_copy_marks.first_unlike));
+			std::cerr << copies << '\n';
+			status = status ? status : 1;
+		}
+	}
 	if (!banks_path.empty())
 	{
 		std::vector<std::pair<uint32_t, uint8_t>> rows(g_banks.begin(), g_banks.end());
@@ -1990,6 +2272,16 @@ int main(int argc, char **argv)
 	if (!handover_path.empty() && !handover_write_file(handover_path))
 	{
 		std::cerr << "The hand-over's file " << handover_path << " cannot be written\n";
+		status = 1;
+	}
+	if (!g_handover_state_path.empty() && !g_handover_state_done)
+	{
+		std::cerr << "No " << g_handover_state_path << ": the BIOS did not start the cartridge in the run's frames\n";
+		status = 1;
+	}
+	if (!g_handover_run_path.empty() && !g_handover_run_done)
+	{
+		std::cerr << "No " << g_handover_run_path << ": the BIOS did not start the cartridge in the run's frames\n";
 		status = 1;
 	}
 	if (!boot_path.empty() && !boot_write_file(boot_path))

@@ -28,8 +28,11 @@
 #include "ngp/sound_cpu.h"
 #include "sound/support.h"
 
+#include <inttypes.h>
 #include <setjmp.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define Z80_PERIOD 2u            /* master clocks a Z80 cycle */
@@ -191,9 +194,20 @@ void sound_trace(uint16_t address)
 		z80.host->trace(address, z80.clock);
 }
 
+/* A jump to code the program's C does not have: the host ends the run, and if it does not, the process ends here.
+   It never comes back, as the C has nothing right to go on with */
 void sound_invalid_jump(uint32_t address)
 {
-	(void)address;
+	char what[120];
+
+	snprintf(what, sizeof(what), "the Z80's program jumped to code its C does not have, at the time %" PRIu64
+		" (master clocks)", z80.access);
+	if (z80.host->fault)
+		z80.host->fault(what, address);
+	fflush(NULL);
+	fprintf(stderr, "%s, to %04X, and the host did not end the run\n", what, (unsigned)address);
+	fflush(stderr);
+	_Exit(3);
 }
 
 /* The driver starts over at 0000: its RETN puts IFF1 back, and the NMI and the calls it was in are left */

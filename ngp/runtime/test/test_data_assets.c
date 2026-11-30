@@ -10,6 +10,9 @@
  *    license:BSD-3-Clause
  *    test_data_assets FOLDER: writes FOLDER/good, FOLDER/overlap and FOLDER/nosection, loads each (one load a run:
  *    the second and third through test_data_assets FOLDER overlap|nosection), and exits 0 when every check holds.
+ *    test_data_assets FOLDER refused: writes FOLDER/refused once for each pointer that does not fit, name that is
+ *    none, item with no names and line of follows.txt that is wrong, and each must be refused with its own problem.
+ *    The same folder with nothing wrong must load, before them and after each one.
  */
 #include "ngp/data_assets.h"
 
@@ -41,7 +44,16 @@ static void make_folder(const char *folder)
 {
 	char command[1100];
 
+#ifdef _WIN32
+	char *at;
+
 	snprintf(command, sizeof(command), "mkdir \"%s\\pieces\" 2>nul", folder);
+	for (at = command; *at; at++)
+		if (*at == '/')
+			*at = '\\';
+#else
+	snprintf(command, sizeof(command), "mkdir -p \"%s/pieces\"", folder);
+#endif
 	if (system(command) != 0)
 	{
 		/* (it may be there already) */
@@ -53,6 +65,16 @@ static int byte_is(uint32_t address, unsigned value)
 	const uint8_t *byte = ngp_assets_data_at(address);
 
 	return byte && *byte == value;
+}
+
+static int bytes_are(uint32_t address, const uint8_t *values, size_t count)
+{
+	size_t index;
+
+	for (index = 0; index < count; index++)
+		if (!byte_is(address + (uint32_t)index, values[index]))
+			return 0;
+	return 1;
 }
 
 static int good_layout(const char *base)
@@ -72,8 +94,20 @@ static int good_layout(const char *base)
 		"Table 300000 tables\n"
 		"Next 300006 tables\n"
 		"Far 310000 tables\n"
-		"BiosData FF5741 bios\n");
+		"BiosData FF5741 bios\n"
+		"LastLow 20FFFF refs\n"
+		"Refs 320000 refs\n");
 	write_text(folder, "code.txt", "MainLoop 2000E7\n");
+	write_text(folder, "refs.txt",
+		"[LastLow]\n"
+		"u8 0x77\n"
+		"[Refs]\n"
+		"ref24 Table+0x2 MainLoop BiosData\n"
+		"ref16 Header LastLow MainLoop+0x10\n"
+		"dist16 Next Table\n"
+		"dist16 Far Table+0x1\r\n"
+		"dist16 Table Table\n");
+	write_text(folder, "follows.txt", "# SECOND FIRST\n\nNext Table\r\n");
 	write_text(folder, "header.txt",
 		"[Header]\n"
 		"text \"AB\\x22\\x5Cz\"\n"
@@ -114,6 +148,12 @@ static int good_layout(const char *base)
 	CHECK(byte_is(0x310000, 0x02) && byte_is(0x310001, 0x00) && byte_is(0x310002, 0x30) && byte_is(0x310003, 0x00),
 		"a ref with an offset");
 	CHECK(byte_is(0x310004, 0x06) && byte_is(0x310006, 0x30), "a ref to a piece");
+	CHECK(bytes_are(0x320000, (const uint8_t[]){ 0x02, 0x00, 0x30, 0xE7, 0x00, 0x20, 0x41, 0x57, 0xFF }, 9),
+		"ref24: three bytes of each address");
+	CHECK(bytes_are(0x320009, (const uint8_t[]){ 0x00, 0x00, 0xFF, 0xFF, 0xF7, 0x00 }, 6),
+		"ref16: the low words, the first and the last one too");
+	CHECK(bytes_are(0x32000F, (const uint8_t[]){ 0x06, 0x00, 0xFF, 0xFF, 0x00, 0x00 }, 6),
+		"dist16: a distance, the longest and none");
 	CHECK(byte_is(0xFF5741, 0x02) && byte_is(0xFF5742, 0x01) && byte_is(0xFF5744, 0x03), "a piece in the BIOS's space");
 	/* by name */
 	data = ngp_assets_piece("Next", &address, &size);
@@ -125,7 +165,8 @@ static int good_layout(const char *base)
 	CHECK(ngp_assets_run(0x300002, 3) == 3u, "a run cut at 'most'");
 	CHECK(ngp_assets_run(0x310000, 0x100) == 8u, "a run ends at a gap");
 	CHECK(ngp_assets_run(0x2FFFFF, 0x100) == 0u, "no run where no piece is");
-	CHECK(ngp_assets_count(&bytes) == 6u && bytes == 8u + 4u + 6u + 5u + 8u + 4u, "the count of pieces and bytes");
+	CHECK(ngp_assets_count(&bytes) == 8u && bytes == 8u + 4u + 6u + 5u + 8u + 4u + 1u + 21u,
+		"the count of pieces and bytes");
 	return 0;
 }
 
@@ -153,14 +194,96 @@ static int bad(const char *base, const char *which)
 	return 0;
 }
 
+/* A folder whose piece Third has the line 'item', and 'follows' as its follows.txt: what its load says */
+static const char *load_with(const char *folder, const char *item, const char *follows)
+{
+	char text[512];
+
+	/* First 300000 (4 bytes), Second 300004 (1), Third 300010 (its item); two code places, at the sides of the
+	   addresses a ref16 can have, and one far from First */
+	write_text(folder, "pieces.txt", "First 300000 tables\nSecond 300004 tables\nThird 300010 tables\n");
+	write_text(folder, "code.txt", "Below 1FFFFF\nAbove 210000\nFar 310000\n");
+	snprintf(text, sizeof(text), "[First]\nu32 0x01020304\n[Second]\nu8 0x05\n[Third]\nu8 0x06\n%s\n", item);
+	write_text(folder, "tables.txt", text);
+	write_text(folder, "follows.txt", follows);
+	return ngp_assets_load(folder);
+}
+
+static void refused(const char *base)
+{
+	static const char right_item[] = "ref24 First", right_follows[] = "Second First\n";
+	/* (whether it is follows.txt's, the wrong text, and what the problem must have) */
+	static const struct { int in_follows; const char *line, *expected; } cases[] = {
+		{ 0, "ref First+0xFFFFFFFF", "First+0xFFFFFFFF is at no address of a ref" },
+		{ 0, "ref24 First+0xD00000", "First+0xD00000 is at no address of a ref24" },
+		{ 0, "ref24 First First+0xD00000", "First+0xD00000 is at no address of a ref24" },
+		{ 0, "ref16 First", "First is at no address of a ref16" },
+		{ 0, "ref16 Below", "Below is at no address of a ref16" },
+		{ 0, "ref16 Above", "Above is at no address of a ref16" },
+		{ 0, "dist16 First Second", "Second is too far, or past the other, for a dist16" },
+		{ 0, "dist16 Far First", "First is too far, or past the other, for a dist16" },
+		{ 0, "dist16 First", "a dist16 is not of two names" },
+		{ 0, "dist16", "a dist16 is not of two names" },
+		{ 0, "dist16 Second First First", "a dist16 is not of two names" },
+		{ 0, "ref", "a ref has no name" },
+		{ 0, "ref24", "a ref24 has no name" },
+		{ 0, "ref16", "a ref16 has no name" },
+		{ 0, "ref Nothing", "is named Nothing" },
+		{ 0, "ref24 First Nothing", "is named Nothing" },
+		{ 0, "ref16 Nothing", "is named Nothing" },
+		{ 0, "dist16 Nothing First", "is named Nothing" },
+		{ 0, "dist16 First Nothing+0x2", "is named Nothing+0x2" },
+		{ 0, "ref First+", "is named First+" },
+		{ 0, "ref First+0x", "is named First+0x" },
+		{ 0, "ref First+2", "is named First+2" },
+		{ 0, "ref First+0x2G", "is named First+0x2G" },
+		{ 0, "ref32 First", "'ref32' is no item" },
+		{ 1, "Third Second\n", "Third does not come right after Second" },
+		{ 1, "First Second\n", "First does not come right after Second" },
+		{ 1, "Second First\nThird First\n", "Third does not come right after First" },
+		{ 1, "First First\n", "First does not come right after First" },
+		{ 1, "Nothing First\n", "Nothing is no piece" },
+		{ 1, "Second Nothing\n", "Nothing is no piece" },
+		{ 1, "Far First\n", "Far is no piece" },
+		{ 1, "Second Far\n", "Far is no piece" },
+		{ 1, "Second\n", "the line of Second is not of two pieces" },
+		{ 1, "Second First First\n", "the line of Second is not of two pieces" },
+	};
+	char folder[1024];
+	const char *problem;
+	size_t index;
+
+	snprintf(folder, sizeof(folder), "%s/refused", base);
+	make_folder(folder);
+	problem = load_with(folder, right_item, right_follows);
+	CHECK(problem == NULL && ngp_assets_loaded(), problem ? problem : "the folder with nothing wrong");
+	for (index = 0; index < sizeof(cases) / sizeof(cases[0]); index++)
+	{
+		const char *line = cases[index].line;
+
+		problem = cases[index].in_follows ? load_with(folder, right_item, line)
+			: load_with(folder, line, right_follows);
+		if (!problem || !strstr(problem, cases[index].expected) || ngp_assets_loaded())
+		{
+			printf("FAILED: \"%s\" must be refused with \"%s\": %s\n", line, cases[index].expected,
+				problem ? problem : "(loaded)");
+			failures++;
+		}
+		problem = load_with(folder, right_item, right_follows);
+		CHECK(problem == NULL && ngp_assets_loaded(), "the folder with nothing wrong, again");
+	}
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 2)
 	{
-		printf("usage: test_data_assets FOLDER [overlap|nosection]\n");
+		printf("usage: test_data_assets FOLDER [overlap|nosection|refused]\n");
 		return 2;
 	}
-	if (argc >= 3)
+	if (argc >= 3 && strcmp(argv[2], "refused") == 0)
+		refused(argv[1]);
+	else if (argc >= 3)
 		bad(argv[1], argv[2]);
 	else
 		good_layout(argv[1]);

@@ -49,7 +49,7 @@ uint8_t port_in(uint8_t port);
 void port_out(uint8_t port, uint8_t value);
 void move_block(uint16_t source, uint16_t destination, uint16_t count, bool upward);
 
-void sound_invalid_jump(uint32_t address);    /* the default of a switch on a jump table's index */
+void sound_invalid_jump(uint32_t address);    /* the default of a switch on a jump's target: it ends the run */
 void sound_restart(void);                     /* the driver starts over at 0000 (its NMI's command 0) */
 void sound_trace(uint16_t address);           /* (a build for the checks: a function started) */
 

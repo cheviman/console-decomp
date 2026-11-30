@@ -64,6 +64,13 @@ class Printer(emit_c.Printer):
 			return f"(uint32_t){READ[node.bits]}(c, {self.expr(node.address)})"
 		return super().expr(node)
 
+	def operator(self, node):
+		if node.name in ("carry_add", "carry_sub", "overflow_add", "overflow_sub"):
+			# (ngp/tlcs900_lifted.h's, as the decompiled C names them: the core's printer names them after the V60)
+			values = ", ".join(self.expr(arg) for arg in node.args)
+			return f"tlcs900_{node.name}{node.args[0].bits}({values})"
+		return super().operator(node)
+
 	def helper(self, name, args, bits):
 		if name.startswith("ldc_read"):
 			return f"(uint32_t)c->{control_register(bits, args[0].value)}"

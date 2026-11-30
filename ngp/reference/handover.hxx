@@ -1,6 +1,7 @@
 /**
  *    Name:        handover.hxx
- *    Description: ngpref's --handover: what the program takes from what the BIOS left at the hand-over
+ *    Description: ngpref's --handover: what the program takes from what the BIOS left at the hand-over, and
+ *                 --handover-state: the memories the BIOS left there
  *    Version:     0.1.0
  *    Created:     27-11-2026
  *    Modified:    27-11-2026
@@ -11,9 +12,18 @@
  *    bytes the program read before writing them, the entries into the BIOS and their causes, and what the
  *    BIOS changed in the console's memories from power on to the hand-over: what a boot in place of the
  *    BIOS's must leave for the program, and which of the BIOS's routines the program goes on using.
+ *
+ *    --handover-state needs nothing recorded: it writes its file at the hand-over itself, with either timing.
  */
 
 bool g_handover_record = false;
+
+// --handover-state: the console's memories at the hand-over, for a program that starts there with no BIOS (a game's
+// SDL build) to start from what the BIOS left and have this run's state hashes: the work RAM (004000-006FFF), the
+// Z80's RAM (007000-007FFF), the I/O (000080-0000BF), the K2GE's 16 KB (008000-00BFFF), then the flash's writes so
+// far (8 bytes, the lowest first): 32840 bytes, which are from the BIOS, as --dump's are
+std::string g_handover_state_path;
+bool g_handover_state_done = false;
 
 namespace
 {
@@ -357,6 +367,29 @@ void handover_instruction(uint32_t pc)
 	}
 	g_previous_pc = pc;
 	g_interrupt_pending = false;
+}
+
+// Before the cartridge's first instruction runs: the file of --handover-state, once
+void handover_state()
+{
+	if (g_handover_state_done || g_handover_state_path.empty())
+		return;
+	g_handover_state_done = true;
+	std::ofstream file(g_handover_state_path, std::ios::binary);
+	const auto put = [&file](const void *data, size_t size) {
+		file.write(static_cast<const char *>(data), std::streamsize(size));
+	};
+	uint8_t writes[8];
+	for (int index = 0; index < 8; index++)
+		writes[index] = uint8_t(ngp_board.flash_writes >> (8 * index));
+	put(ngp_board.main_ram, sizeof(ngp_board.main_ram));
+	put(ngp_board.sound_ram, sizeof(ngp_board.sound_ram));
+	put(ngp_board.io, sizeof(ngp_board.io));
+	put(nv_memory(), 0x4000);
+	put(writes, sizeof(writes));
+	file.close();
+	if (!file)
+		throw std::runtime_error("the hand-over's state cannot be written to " + g_handover_state_path);
 }
 
 void handover_interrupt(uint32_t vector)

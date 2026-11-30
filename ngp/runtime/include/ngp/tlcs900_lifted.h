@@ -8,13 +8,25 @@
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
- *    The IR masks a shift's count as x86 does (5 bits); the parity is tlcs900.c's tl_parity8 and tl_parity16
- *    as a value (1 when the number of bits set is even, the V flag the core sets).
+ *    The IR masks a shift's count as x86 does (5 bits); the parity is tlcs900.c's tl_parity8, tl_parity16 and
+ *    tl_parity32 as a value (1 when the number of bits set is even, the V flag the core sets); the carry and the
+ *    overflow of a sum or a difference with a carry in are C and V as its additions and subtractions set them.
  */
 #ifndef NGP_TLCS900_LIFTED_H
 #define NGP_TLCS900_LIFTED_H
 
 #include <stdint.h>
+
+/* A call of something no header declares is an error in every file that includes this one, not a warning (C takes
+   it as a function that returns an int, which the linker may never be asked for): the generated C calls nothing by
+   accident. C++ has no such calls */
+#ifndef __cplusplus
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(error : 4013)
+#elif defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic error "-Wimplicit-function-declaration"
+#endif
+#endif
 
 static inline uint32_t shl32(uint32_t value, int count)
 {
@@ -51,8 +63,28 @@ static inline uint32_t tl_lifted_parity_even16(uint32_t value)
 	return (~value) & 1u;
 }
 
-/* The core's helpers the IR names as helper:NAME (value) and helper:NAME_f (the flags byte F after it), run on a
-   scratch CPU whose F is the one given: MAME's loops and corner cases exactly (tlcs900.c) */
+static inline uint32_t tl_lifted_parity_even32(uint32_t value)
+{
+	return tl_lifted_parity_even16(value ^ (value >> 16));
+}
+
+/* C and V of a + b + c (ADD, ADC) and of a - b - c (SUB, SBC, CP, NEG), c 0 or 1 */
+#define TL_CARRIES(bits, type, wide) \
+static inline uint32_t tlcs900_carry_add##bits(uint32_t a, uint32_t b, uint32_t c) \
+{ return (uint32_t)(((wide)(type)a + (type)b + (c & 1u)) >> bits) & 1u; } \
+static inline uint32_t tlcs900_carry_sub##bits(uint32_t a, uint32_t b, uint32_t c) \
+{ return (wide)(type)a < (wide)(type)b + (c & 1u); } \
+static inline uint32_t tlcs900_overflow_add##bits(uint32_t a, uint32_t b, uint32_t c) \
+{ const type result = (type)(a + b + (c & 1u)); return ((uint32_t)(type)((result ^ a) & (result ^ b)) >> (bits - 1)) & 1u; } \
+static inline uint32_t tlcs900_overflow_sub##bits(uint32_t a, uint32_t b, uint32_t c) \
+{ const type result = (type)(a - b - (c & 1u)); return ((uint32_t)(type)((result ^ a) & (a ^ b)) >> (bits - 1)) & 1u; }
+
+TL_CARRIES(8, uint8_t, uint32_t)
+TL_CARRIES(16, uint16_t, uint32_t)
+TL_CARRIES(32, uint32_t, uint64_t)
+
+/* The core's helpers the IR names as helper:NAME (value) and helper:NAME_carry and the like (the flag after it),
+   run on a scratch CPU with the flags they read, the ones given: MAME's loops and corner cases exactly (tlcs900.c) */
 #include "ngp/tlcs900.h"
 #include "ngp/tlcs900_ops.h"
 
@@ -93,18 +125,21 @@ uint32_t tl_divs16(tlcs900_t *c, int32_t a, int16_t b);
 
 #define TL_LIFTED_SCRATCH(f) tlcs900_t scratch; scratch.sr.b.l = (uint8_t)(f); scratch.cycles = 0
 
+/* The shifts and rotations by a count in a register (the low 4 bits, 0 being 16: at least one, so nothing but the
+   carry of RL and RR comes in): the result, and the last bit out, which is C after it (S, Z and V are the
+   result's; a constant count is a C shift: tlcs900/lift.py) */
 #define TL_LIFTED_SHIFT(name, type) \
-static inline uint32_t tl_lifted_##name(uint32_t a, uint32_t s, uint32_t f) \
-{ TL_LIFTED_SCRATCH(f); return tl_##name(&scratch, (type)a, (uint8_t)s); } \
-static inline uint32_t tl_lifted_##name##_f(uint32_t a, uint32_t s, uint32_t f) \
-{ TL_LIFTED_SCRATCH(f); tl_##name(&scratch, (type)a, (uint8_t)s); return scratch.sr.b.l; }
+static inline uint32_t tl_lifted_##name(uint32_t a, uint32_t s) \
+{ TL_LIFTED_SCRATCH(0); return tl_##name(&scratch, (type)a, (uint8_t)s); } \
+static inline uint32_t tl_lifted_##name##_carry(uint32_t a, uint32_t s) \
+{ TL_LIFTED_SCRATCH(0); tl_##name(&scratch, (type)a, (uint8_t)s); return scratch.sr.b.l & 1u; }
 
-TL_LIFTED_SHIFT(rl8, uint8_t)
-TL_LIFTED_SHIFT(rl16, uint16_t)
-TL_LIFTED_SHIFT(rl32, uint32_t)
-TL_LIFTED_SHIFT(rr8, uint8_t)
-TL_LIFTED_SHIFT(rr16, uint16_t)
-TL_LIFTED_SHIFT(rr32, uint32_t)
+#define TL_LIFTED_ROTATE(name, type) \
+static inline uint32_t tl_lifted_##name(uint32_t a, uint32_t s, uint32_t carry) \
+{ TL_LIFTED_SCRATCH(carry & 1u); return tl_##name(&scratch, (type)a, (uint8_t)s); } \
+static inline uint32_t tl_lifted_##name##_carry(uint32_t a, uint32_t s, uint32_t carry) \
+{ TL_LIFTED_SCRATCH(carry & 1u); tl_##name(&scratch, (type)a, (uint8_t)s); return scratch.sr.b.l & 1u; }
+
 TL_LIFTED_SHIFT(rlc8, uint8_t)
 TL_LIFTED_SHIFT(rlc16, uint16_t)
 TL_LIFTED_SHIFT(rlc32, uint32_t)
@@ -120,30 +155,50 @@ TL_LIFTED_SHIFT(sra32, uint32_t)
 TL_LIFTED_SHIFT(srl8, uint8_t)
 TL_LIFTED_SHIFT(srl16, uint16_t)
 TL_LIFTED_SHIFT(srl32, uint32_t)
+TL_LIFTED_ROTATE(rl8, uint8_t)
+TL_LIFTED_ROTATE(rl16, uint16_t)
+TL_LIFTED_ROTATE(rl32, uint32_t)
+TL_LIFTED_ROTATE(rr8, uint8_t)
+TL_LIFTED_ROTATE(rr16, uint16_t)
+TL_LIFTED_ROTATE(rr32, uint32_t)
 
-/* DIV RR,src: tl_div8 (a word by a byte), tl_div16 (a long by a word), DIVS the same signed */
-static inline uint32_t tl_lifted_div8(uint32_t a, uint32_t b, uint32_t f)
-{ TL_LIFTED_SCRATCH(f); return tl_div8(&scratch, (uint16_t)a, (uint8_t)b); }
-static inline uint32_t tl_lifted_div8_f(uint32_t a, uint32_t b, uint32_t f)
-{ TL_LIFTED_SCRATCH(f); tl_div8(&scratch, (uint16_t)a, (uint8_t)b); return scratch.sr.b.l; }
-static inline uint32_t tl_lifted_div16(uint32_t a, uint32_t b, uint32_t f)
-{ TL_LIFTED_SCRATCH(f); return tl_div16(&scratch, a, (uint16_t)b); }
-static inline uint32_t tl_lifted_div16_f(uint32_t a, uint32_t b, uint32_t f)
-{ TL_LIFTED_SCRATCH(f); tl_div16(&scratch, a, (uint16_t)b); return scratch.sr.b.l; }
-static inline uint32_t tl_lifted_divs8(uint32_t a, uint32_t b, uint32_t f)
-{ TL_LIFTED_SCRATCH(f); return tl_divs8(&scratch, (int16_t)a, (int8_t)b); }
-static inline uint32_t tl_lifted_divs8_f(uint32_t a, uint32_t b, uint32_t f)
-{ TL_LIFTED_SCRATCH(f); tl_divs8(&scratch, (int16_t)a, (int8_t)b); return scratch.sr.b.l; }
-static inline uint32_t tl_lifted_divs16(uint32_t a, uint32_t b, uint32_t f)
-{ TL_LIFTED_SCRATCH(f); return tl_divs16(&scratch, (int32_t)a, (int16_t)b); }
-static inline uint32_t tl_lifted_divs16_f(uint32_t a, uint32_t b, uint32_t f)
-{ TL_LIFTED_SCRATCH(f); tl_divs16(&scratch, (int32_t)a, (int16_t)b); return scratch.sr.b.l; }
+/* DIV RR,src: tl_div8 (a word by a byte), tl_div16 (a long by a word), DIVS the same signed: the quotient in the
+   low half and the remainder in the high one, and V, the only flag it changes */
+#define TL_LIFTED_DIVIDE(name, wide, narrow) \
+static inline uint32_t tl_lifted_##name(uint32_t a, uint32_t b) \
+{ TL_LIFTED_SCRATCH(0); return tl_##name(&scratch, (wide)a, (narrow)b); } \
+static inline uint32_t tl_lifted_##name##_overflow(uint32_t a, uint32_t b) \
+{ TL_LIFTED_SCRATCH(0); tl_##name(&scratch, (wide)a, (narrow)b); return (scratch.sr.b.l >> 2) & 1u; }
 
-/* DAA r: tl_op_DAABR on the register */
-static inline uint32_t tl_lifted_daa(uint32_t a, uint32_t f)
-{ uint8_t value = (uint8_t)a; TL_LIFTED_SCRATCH(f); scratch.p1_reg8 = &value; tl_op_DAABR(&scratch); return value; }
-static inline uint32_t tl_lifted_daa_f(uint32_t a, uint32_t f)
-{ uint8_t value = (uint8_t)a; TL_LIFTED_SCRATCH(f); scratch.p1_reg8 = &value; tl_op_DAABR(&scratch); return scratch.sr.b.l; }
+TL_LIFTED_DIVIDE(div8, uint16_t, uint8_t)
+TL_LIFTED_DIVIDE(div16, uint32_t, uint16_t)
+TL_LIFTED_DIVIDE(divs8, int16_t, int8_t)
+TL_LIFTED_DIVIDE(divs16, int32_t, int16_t)
+
+/* DAA r: tl_op_DAABR on the register, from C, H and N: the result, and C and H after it */
+#define TL_LIFTED_DAA \
+	uint8_t value = (uint8_t)a; \
+	TL_LIFTED_SCRATCH((carry & 1u) | (half_carry & 1u) << 4 | (subtract & 1u) << 1); \
+	scratch.p1_reg8 = &value; \
+	tl_op_DAABR(&scratch)
+
+static inline uint32_t tl_lifted_daa(uint32_t a, uint32_t carry, uint32_t half_carry, uint32_t subtract)
+{
+	TL_LIFTED_DAA;
+	return value;
+}
+
+static inline uint32_t tl_lifted_daa_carry(uint32_t a, uint32_t carry, uint32_t half_carry, uint32_t subtract)
+{
+	TL_LIFTED_DAA;
+	return scratch.sr.b.l & 1u;
+}
+
+static inline uint32_t tl_lifted_daa_half_carry(uint32_t a, uint32_t carry, uint32_t half_carry, uint32_t subtract)
+{
+	TL_LIFTED_DAA;
+	return (scratch.sr.b.l >> 4) & 1u;
+}
 
 /* The effects: EI (the IFF, and the interrupts checked after the next instruction), LDF (the register bank),
    HALT, NORMAL (the system mode off), as the core's operations do them */

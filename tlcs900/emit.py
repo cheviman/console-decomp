@@ -147,6 +147,12 @@ class Writer(emit.FunctionWriter):
 			return [f"ngp_invalid_jump({self.exact(end.address)});", self.return_text()]
 		return super().ending(end)
 
+	def rom_address_name(self, node):
+		"""The core's, in parentheses where it is a sum (address_text's places inside a label's data): the core takes
+		it for one name, and casts it as one, "(int32_t)NAME"."""
+		name = super().rom_address_name(node)
+		return f"({name})" if name is not None and " + " in name else name
+
 	def effect(self, statement):
 		name = statement.name
 		args = statement.args
@@ -166,6 +172,10 @@ class Writer(emit.FunctionWriter):
 			return ["ngp_reti();"]
 		if name == "object_end":
 			return ["ngp_object_end();"]
+		if name == "power_off":
+			return ["ngp_power_off();"]
+		if name == "code_copied":
+			return [f"ngp_code_copied({self.exact(args[0])}, {self.exact(args[1])});"]
 		if name == "invalid_jump":
 			return [f"ngp_invalid_jump({self.exact(args[0])});"]
 		if name == "unknown_call":
@@ -195,6 +205,10 @@ class Emitter(emit.Emitter):
 		share their addresses with every small offset and count: their accesses are named as accesses)."""
 		if (value & 0xFFFFFF) < 0x100:
 			return None
+		# (one read inside a label's data, memory.py's within: the label's address and the bytes into it)
+		place = self.memory.place_within(value)
+		if place is not None:
+			return f"{place[0].name}_ADDRESS + 0x{place[1]:X}u", cprint.ADD
 		return super().address_text(value)
 
 

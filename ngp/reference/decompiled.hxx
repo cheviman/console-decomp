@@ -10,8 +10,8 @@
  * shares (XIZ, the SR but its flags, F''s bits but its flags, and XSP as the memory stack's pointer). The program
  * owns the run from then on: where it waits it calls the console's step (ngp_console_step, the same as the
  * function form's), and its interrupts are taken by the runtime's game.c, on the runtime's chip. The frames asked
- * for done, or the program off its path (ngp_game_host.fault), the step jumps back here (longjmp). The C has no
- * CPU: the state's hash is compared without the registers and the stack (--state-skip). From the hand-over on, the
+ * for done, or the program off its path (ngp_game_host.fault) or the console off (its power_off: the frame that was
+ * running has no end), the run jumps back here (longjmp). The C has no CPU: the state's hash is compared without the registers and the stack (--state-skip). From the hand-over on, the
  * program's data is the game's assets (--assets DIR, assets/ by default: ngp_game_load_data), and the board holds no
  * dump of the cartridge or of the BIOS: MAME's core read them up to there, as the BIOS's boot did.
  */
@@ -44,6 +44,7 @@ void decompiled_frame_end(uint64_t frame, uint64_t time)
 		std::fprintf(g_dc_trace, "%" PRIu64 " end SR %04X SP %06X XIZ %06X chip %d\n", frame, unsigned(sr_rest),
 			unsigned(memory_sp), unsigned(xiz), int(g_runtime_cpu.check_irqs));
 	board_frame_end(frame, time);
+	ngp_game_frame_ended();
 }
 
 // The time of a wait's step as the runtime's chip sees it: its devices, then the micro DMA with the C's IFF
@@ -53,6 +54,12 @@ void decompiled_pass_time(int cycles)
 	ngp_tmp95c061_dma(&g_runtime_cpu, (sr_rest >> 12) & 7);
 }
 
+// The console goes off (ngp_power_off): the run ends in the frame that was running, whose end never comes
+void decompiled_power_off()
+{
+	std::longjmp(g_fn_jump, 3);
+}
+
 [[noreturn]] void decompiled_run()
 {
 	if (!g_runtime_board)
@@ -60,6 +67,7 @@ void decompiled_pass_time(int cycles)
 	g_cpu->tl_state(&g_tr);
 	g_tr_active = true;                 // (the TMP95C061's registers are the runtime chip's)
 	g_frames_now = true;
+	g_copy_marking = false;             // (--copied-code: none was made up to here, and from here on they are the C's)
 	g_dc_frame = g_frame;
 	uint32_t hand_over[20];
 	for (int bank = 0; bank < 4; bank++)
@@ -83,12 +91,15 @@ void decompiled_pass_time(int cycles)
 	// of the BIOS in it, and serves both spaces from the pieces (its save area and its flash's IDs stay its own)
 	if (const char *problem = ngp_game_load_data(g_dc_assets.c_str()))
 		throw std::runtime_error(std::string("--run-decompiled: the game's data in ") + g_dc_assets + ": " + problem);
+	if (const char *problem = ngp_ram_guard())
+		throw std::runtime_error(std::string("--run-decompiled: ") + problem);
 	ngp_board.cartridge = nullptr;
 	ngp_board.cartridge_size = 0;
 	ngp_board.bios = nullptr;
 	ngp_game.chip = &g_runtime_cpu;
 	ngp_game.step = ngp_console_step;
 	ngp_game.fault = functions_fault;
+	ngp_game.power_off = decompiled_power_off;
 	if (const char *path = std::getenv("NGP_TRACE_FUNCTIONS"))
 	{
 		g_dc_trace = std::fopen(path, "w");
@@ -113,6 +124,8 @@ void decompiled_pass_time(int cycles)
 	}
 	if (why == 1)
 		throw frames_done{};
+	if (why == 3)
+		throw powered_off{};
 	throw std::runtime_error(g_fn_fault);
 }
 
@@ -121,9 +134,23 @@ void decompiled_pass_time(int cycles)
 
 ngp_sound_host g_dc_sound_host;
 
+// The decompiled Z80 program jumped to code it does not have. While the decompiled C owns the run (its setjmp is
+// done), it ends as that C's faults do: the frames it jumps over are C's, and ngpsound's and the step's, which have
+// nothing to destroy where the Z80's program runs. With MAME's TMP95C061 there is no such place to jump to, and a
+// C++ exception cannot go through the program's C: the process ends, with the status of a fault
+void decompiled_sound_fault(const char *what, uint32_t address)
+{
+	if (g_dc_run && g_runtime_board_on)
+		functions_fault(what, address);
+	std::cout.flush();
+	std::cerr << "stopped in frame " << g_frame << ": " << what << ", to " << std::hex << address << std::endl;
+	std::_Exit(2);
+}
+
 void decompiled_sound_attach(uint64_t time, const ns_decompiled_host *host)
 {
-	g_dc_sound_host = { host->psg_write, host->comm_read, host->comm_write, host->int5, host->trace };
+	g_dc_sound_host = { host->psg_write, host->comm_read, host->comm_write, host->int5, host->trace,
+		decompiled_sound_fault };
 	ngp_sound_attach(time, &g_dc_sound_host);
 }
 
@@ -139,6 +166,10 @@ void decompiled_summary()
 {
 	if (!g_dc_run)
 		return;
+	if (ngp_game_wrong_copy.number)
+		std::cout << "the C's copy of code " << ngp_game_wrong_copy.number
+			<< (ngp_game_wrong_copy.gone_wrong ? (ngp_game_wrong_copy.late ? " was made late" : " was left out")
+				: " was asked to go wrong, and there was none") << " (--copied-code-wrong)\n";
 	std::cout << "run as the decompiled C from frame " << g_dc_frame << ": " << ngp_game_interrupts
 		<< " interrupts taken, " << ngp_game_steps << " waits' steps, " << ngp_game_objects_ended << " objects ended\n";
 	size_t bytes = 0;
@@ -147,6 +178,13 @@ void decompiled_summary()
 		<< ngp_board.data_missing << " reads over the bus where they have none";
 	if (ngp_board.data_missing)
 		std::cout << " (the first at " << std::hex << std::uppercase << ngp_board.first_missing << std::dec << ")";
+	std::cout << "\naddresses of the C outside its RAM: ";
+	if (ngp_ram_guarded())
+		std::cout << "none, with the guard (each would have stopped the run)";
+	else
+		std::cout << ngp_board.ram_outside;
+	if (ngp_board.ram_outside)
+		std::cout << " (the first " << std::hex << std::uppercase << ngp_board.first_ram_outside << std::dec << ")";
 	std::cout << '\n';
 }
 #else

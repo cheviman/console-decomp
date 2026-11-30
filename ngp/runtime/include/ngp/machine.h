@@ -32,6 +32,11 @@
  *    and puts back from what they held at power on whenever the chip returns to reading. MAME's flash
  *    changes the whole cartridge; a program or an erase that MAME would have done outside the save area is
  *    counted in flash_lost instead, so a run says whether the board kept everything.
+ *
+ *    A decompiled game's C reaches the work RAM by the program's addresses (ngp/ram.h), which says what one that is
+ *    outside it does: the Z80's RAM follows the work RAM here as on the bus, and NGP_RAM_PLACE bytes of nobody's
+ *    follow it. With NGP_RAM_GUARD (a check's build, the same in every file) the work RAM is between the guard's
+ *    two areas instead.
  */
 #ifndef NGP_MACHINE_H
 #define NGP_MACHINE_H
@@ -53,6 +58,15 @@ extern "C" {
 #define NGP_CHIP_SIZE       0x200000u
 #define NGP_SAVE_SIZE       0x8000u     /* the flash the board keeps in RAM, from the host's save_base */
 #define NGP_NVRAM_SIZE      0x3020u     /* MAME's ngpc.nv: the work RAM, then the first 32 bytes of the I/O */
+#define NGP_RAM_PLACE       0x100u      /* more than any record of a game's takes (ngp/ram.h) */
+
+#ifdef NGP_RAM_GUARD
+#ifdef __cplusplus
+#define NGP_RAM_PAGES alignas(4096)
+#else
+#define NGP_RAM_PAGES _Alignas(4096)
+#endif
+#endif
 
 /* MAME's ngp.cpp, lines 122-133: the flash chip's command states */
 enum
@@ -116,8 +130,16 @@ typedef struct ngp_machine
 	ngp_flash_chip flash[2];
 	const uint8_t *bios;             /* the BIOS's 64 KB at FF0000 (the reference's), or NULL: it reads 0 */
 
+#ifdef NGP_RAM_GUARD
+	NGP_RAM_PAGES uint8_t guard_below[0x4000];    /* 000000-003FFF, which nothing may touch (ngp/ram.h) */
+	uint8_t main_ram[0x3000];        /* 004000-006FFF */
+	uint8_t guard_above[0x1000000 - 0x7000 + 0x10000];    /* 007000-FFFFFF and 64 KB more, likewise */
+	uint8_t sound_ram[0x1000];       /* 007000-007FFF */
+#else
 	uint8_t main_ram[0x3000];        /* 004000-006FFF */
 	uint8_t sound_ram[0x1000];       /* 007000-007FFF */
+	uint8_t ram_end[NGP_RAM_PLACE];  /* (nobody's: where a record that starts below 8000 ends) */
+#endif
 	uint8_t io[0x40];                /* 000080-0000BF as last written */
 
 	uint8_t controls;                /* held: the pad's NGP_UP... and NGP_POWER (ngp/script.h) */
@@ -128,6 +150,8 @@ typedef struct ngp_machine
 	uint64_t flash_lost;             /* programs and erases MAME would have done outside the save area */
 	uint64_t data_missing;           /* reads of the cartridge's or the BIOS's space where the assets have no byte */
 	uint32_t first_missing;          /* the first of them */
+	uint64_t ram_outside;            /* the C's accesses at an address outside its RAM (ngp/ram.h), */
+	uint32_t first_ram_outside;      /* and the first one's address */
 
 	ngp_hooks hooks;
 } ngp_machine;
@@ -137,11 +161,18 @@ extern ngp_machine ngp_board;
 /* The cartridge in the slot: 'size' bytes the host keeps while the board runs, its save area at 'save_base'
    (NGP_SAVE_SIZE bytes, in the cartridge's space) taken from the cartridge. The chips as MAME's
    load_ngp_cart sets them (chip 0, and chip 1 for 4 MB; Toshiba IDs by size) and their 16 bytes of IDs as
-   machine_start takes them */
+   machine_start takes them.
+   With no dump ('cartridge' NULL), a cartridge of 'size' bytes that never saved, whose program's data is the
+   game's assets: the same chips, the save area erased (FF), and the IDs from there and from hooks.data_at,
+   which must be set (a byte neither holds is 0, as past a dump) */
 void ngp_insert(const uint8_t *cartridge, uint32_t size, uint32_t save_base);
 
-/* Power on: the RAM and the I/O cleared, the flash chips reading, TO3 low (MAME's machine_reset); the
-   cartridge, its save area, the BIOS, the clock, the controls and the hooks stay */
+/* After ngp_insert: the save area is NGP_SAVE_SIZE bytes a host kept (ngp_board.save as a run left it), and
+   those of the flash's IDs that are in it are taken from it */
+void ngp_insert_save(const uint8_t *save);
+
+/* Power on: the RAM and the I/O cleared, the flash chips reading, TO3 low (MAME's machine_reset), the
+   statistics from 0; the cartridge, its save area, the BIOS, the clock, the controls and the hooks stay */
 void ngp_power_on(void);
 
 /* The TMP95C061's bus, a byte */

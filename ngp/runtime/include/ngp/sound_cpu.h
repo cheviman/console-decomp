@@ -29,6 +29,9 @@ typedef struct ngp_sound_host
 	void (*comm_write)(uint8_t data);        /* the Z80 writes 8000 */
 	void (*int5)(int state);                 /* 1: a write to C000; 0: a write to a port */
 	void (*trace)(uint16_t address, uint64_t time);   /* (optional) a function started (sound_trace) */
+	/* the program left its path, at 'address' ('what' has its time): the run ends there, and it does not return.
+	   If it does, or is none, the process ends (status 3) */
+	void (*fault)(const char *what, uint32_t address);
 } ngp_sound_host;
 
 /* The game's sound program's ways in (its decompiled C) */

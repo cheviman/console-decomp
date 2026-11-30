@@ -189,44 +189,38 @@ def is_zero(value):
 
 
 def parity_even(value):
-	"""V after the logic operations at 8 and 16 bits: 1 when the result has an even number of bits set."""
+	"""V after the logic operations at 8 and 16 bits, and after the shifts at any width: 1 when the result has an
+	even number of bits set."""
 	return op(f"helper:parity_even{value.bits}", value, bits=1)
 
 
 # ---- the arithmetic, MAME's helpers (tlcs900.c: tl_add8 ... tl_xor32) ----
 
-def add_flags(lifter, a, b, result, carry_in=None):
-	"""tl_add / tl_adc: S Z H V N C (H from bit 4 of a ^ b ^ result, none at 32 bits: cleared)."""
+def add_flags(lifter, a, b, result, carry_in=None, carry=True):
+	"""tl_add / tl_adc: S Z H V N C (H from bit 4 of a ^ b ^ result, none at 32 bits: cleared); C stays as it was
+	without 'carry' (INC). MAME's C, result < a (or equal, with a carry in), is the sum's carry out, which with no
+	carry in is result < b too: b still holds where the sum went over a."""
 	bits = result.bits
 	lifter.flag("s", bit(result, bits - 1))
 	lifter.flag("z", is_zero(result))
 	lifter.flag("h", bit(op("xor", op("xor", a, b, bits=bits), result, bits=bits), 4) if bits != 32 else 0)
-	lifter.flag("ov", bit(op("and", op("xor", result, a, bits=bits), op("xor", result, b, bits=bits),
-	                             bits=bits), bits - 1))
+	lifter.flag("ov", op("overflow_add", a, b, carry_in or ir.const(0, 1), bits=1))
 	lifter.flag("n", 0)
-	less = op("ult", result, a, bits=1)
-	if carry_in is None:
-		lifter.flag("cy", less)
-	else:
-		same = op("and", op("eq", result, a, bits=1), carry_in, bits=1)
-		lifter.flag("cy", op("or", less, same, bits=1))
+	if carry:
+		lifter.flag("cy", op("ult", result, b, bits=1) if carry_in is None else op("carry_add", a, b, carry_in, bits=1))
 
 
-def sub_flags(lifter, a, b, result, carry_in=None):
-	"""tl_sub / tl_sbc: S Z H V N=1 C (C when result > a, or for SBC a borrow with b all ones)."""
+def sub_flags(lifter, a, b, result, carry_in=None, carry=True):
+	"""tl_sub / tl_sbc: S Z H V N=1 C; C stays as it was without 'carry' (DEC). MAME's C, result > a (or for SBC a
+	borrow with b all ones), is the borrow: a < b."""
 	bits = result.bits
 	lifter.flag("s", bit(result, bits - 1))
 	lifter.flag("z", is_zero(result))
 	lifter.flag("h", bit(op("xor", op("xor", a, b, bits=bits), result, bits=bits), 4) if bits != 32 else 0)
-	lifter.flag("ov", bit(op("and", op("xor", result, a, bits=bits), op("xor", a, b, bits=bits),
-	                             bits=bits), bits - 1))
+	lifter.flag("ov", op("overflow_sub", a, b, carry_in or ir.const(0, 1), bits=1))
 	lifter.flag("n", 1)
-	more = op("ult", a, result, bits=1)
-	if carry_in is None:
-		lifter.flag("cy", more)
-	else:
-		all_ones = op("eq", b, ir.const(ir.MASKS[bits], bits), bits=1)
-		lifter.flag("cy", op("or", more, op("and", carry_in, all_ones, bits=1), bits=1))
+	if carry:
+		lifter.flag("cy", op("carry_sub", a, b, carry_in or ir.const(0, 1), bits=1))
 
 
 def logic_flags(lifter, result, half):
@@ -240,22 +234,50 @@ def logic_flags(lifter, result, half):
 	lifter.flag("cy", 0)
 
 
-def arithmetic(lifter, operation, a, b):
-	"""The result of ADD, ADC, SUB, SBC, CP, AND, OR, XOR of a and b, with their flags set (CP's is SUB's)."""
+def same_register(a, b):
+	"""True where both values are one read of a register (SUB WA,WA): each load from memory is a temporary of its
+	own, so two of those never are."""
+	return a == b and not isinstance(a, (ir.Const, ir.Temp))
+
+
+def cleared(lifter, operation, bits):
+	"""SUB, CP and XOR of a register with itself, which is how the program clears one: 0 whatever it held, so it
+	reads nothing (the data flow would take it as an input of the function, and of its callers), with its flags."""
+	values = {"s": 0, "z": 1, "h": 0, "ov": 0, "n": 1, "cy": 0}
+	if operation == "xor":
+		values.update(n=0, ov=1 if bits != 32 else 0)     # (0 has an even number of bits set)
+	for name, value in values.items():
+		lifter.flag(name, value)
+	return ir.const(0, bits)
+
+
+def arithmetic(lifter, operation, a, b, carry=True):
+	"""The result of ADD, ADC, SUB, SBC, CP, AND, OR, XOR of a and b, with their flags set (CP's is SUB's); C left
+	as it was without 'carry' (INC, DEC). The two values are bound first: the flags still say what they come
+	from after the result goes over a register (conditions.py compares values that cannot have changed since)."""
 	bits = a.bits
-	carry = ir.Flag("cy")
+	if same_register(a, b):
+		if operation in ("sub", "cp", "xor"):
+			return cleared(lifter, operation, bits)
+		if operation == "sbc":
+			a = b = ir.const(0, bits)                     # (the borrow alone: nothing of the register comes in)
+		if operation in ("and", "or"):
+			result = lifter.temp(a)                       # (the register as it was, tested)
+			logic_flags(lifter, result, 1 if operation == "and" else 0)
+			return result
+	a, b = (value if isinstance(value, (ir.Const, ir.Temp)) else lifter.temp(value) for value in (a, b))
 	if operation == "add":
 		result = lifter.temp(op("add", a, b, bits=bits))
-		add_flags(lifter, a, b, result)
+		add_flags(lifter, a, b, result, carry=carry)
 	elif operation == "adc":
-		carry_in = lifter.temp(carry)
+		carry_in = lifter.temp(ir.Flag("cy"))
 		result = lifter.temp(op("add", op("add", a, b, bits=bits), op("zext", carry_in, bits=bits), bits=bits))
 		add_flags(lifter, a, b, result, carry_in)
 	elif operation in ("sub", "cp"):
 		result = lifter.temp(op("sub", a, b, bits=bits))
-		sub_flags(lifter, a, b, result)
+		sub_flags(lifter, a, b, result, carry=carry)
 	elif operation == "sbc":
-		carry_in = lifter.temp(carry)
+		carry_in = lifter.temp(ir.Flag("cy"))
 		result = lifter.temp(op("sub", op("sub", a, b, bits=bits), op("zext", carry_in, bits=bits), bits=bits))
 		sub_flags(lifter, a, b, result, carry_in)
 	elif operation in ("and", "or", "xor"):
@@ -263,6 +285,85 @@ def arithmetic(lifter, operation, a, b):
 		logic_flags(lifter, result, 1 if operation == "and" else 0)
 	else:
 		raise Unsupported(operation)
+	return result
+
+
+# ---- the shifts, MAME's helpers (tlcs900.c: tl_rl8 ... tl_srl32) ----
+
+def shifted(name, value, count, carry):
+	"""(the result, the last bit out) of a shift or a rotation of 'value' by a constant: 1 to 16 places (a count's
+	low 4 bits, 0 being 16), which can be more than the value has. Only RL and RR take C in ('carry')."""
+	bits = value.bits
+	places = (count & 0x0F) or 16
+
+	def left(distance):
+		return op("shl", value, ir.const(distance, bits), bits=bits)
+
+	def right(distance):
+		return op("shr", value, ir.const(distance, bits), bits=bits)
+	if name == "sla":
+		if places > bits:
+			return ir.const(0, bits), ir.const(0, 1)
+		return ir.const(0, bits) if places == bits else left(places), bit(value, bits - places)
+	if name == "srl":
+		if places > bits:
+			return ir.const(0, bits), ir.const(0, 1)
+		return ir.const(0, bits) if places == bits else right(places), bit(value, places - 1)
+	if name == "sra":
+		last = min(places, bits) - 1
+		return op("sar", value, ir.const(min(places, bits - 1), bits), bits=bits), bit(value, last)
+	if name in ("rlc", "rrc"):
+		distance = (places if name == "rlc" else -places) % bits
+		result = value if not distance else op("or", left(distance), right(bits - distance), bits=bits)
+		return result, bit(result, 0 if name == "rlc" else bits - 1)
+	# RL and RR: a rotation of the value and C together, bits + 1 of them
+	distance = places % (bits + 1)
+	if not distance:
+		return value, carry
+	parts = []
+	if name == "rl":
+		if distance < bits:
+			parts.append(left(distance))
+		moved = distance - 1
+		if distance > 1:
+			parts.append(right(bits + 1 - distance))
+		out = bit(value, bits - distance)
+	else:
+		if distance < bits:
+			parts.append(right(distance))
+		moved = bits - distance
+		if distance > 1:
+			parts.append(left(bits + 1 - distance))
+		out = bit(value, distance - 1)
+	carried = op("zext", carry, bits=bits)
+	parts.append(op("shl", carried, ir.const(moved, bits), bits=bits) if moved else carried)
+	result = parts[0]
+	for part in parts[1:]:
+		result = op("or", result, part, bits=bits)
+	return result, out
+
+
+def shift(lifter, name, value, count):
+	"""The result of a shift or a rotation, with its flags set: S, Z and V (the parity) of the result, H and N
+	clear, C the last bit out. No flag but RL's and RR's C is an input: MAME shifts at least once."""
+	bits = value.bits
+	if not isinstance(value, ir.Temp):
+		value = lifter.temp(value)
+	carry = lifter.temp(ir.Flag("cy")) if name in ("rl", "rr") else None
+	if isinstance(count, ir.Const):
+		result, out = shifted(name, value, count.value, carry)
+		result = lifter.temp(result)
+	else:
+		count = lifter.temp(count)
+		inputs = (value, count) if carry is None else (value, count, op("zext", carry, bits=8))
+		result = lifter.temp(op(f"helper:{name}{bits}", *inputs, bits=bits))
+		out = op(f"helper:{name}{bits}_carry", *inputs, bits=1)
+	lifter.flag("s", bit(result, bits - 1))
+	lifter.flag("z", is_zero(result))
+	lifter.flag("h", 0)
+	lifter.flag("ov", parity_even(result))
+	lifter.flag("n", 0)
+	lifter.flag("cy", out)
 	return result
 
 
@@ -361,7 +462,7 @@ def lift_data(lifter, instruction):
 		a = destination.read()
 		b = source.read()
 		result = arithmetic(lifter, mnemonic, a, b)
-		if mnemonic != "cp":
+		if mnemonic != "cp" and not (mnemonic in ("and", "or") and same_register(a, b)):
 			destination.write(result)
 		source.done()
 		destination.done()
@@ -393,6 +494,7 @@ def condition(number):
 	"""tlcs900.c's tl_condition_true: a condition code 0-15 as the flags give it."""
 	s, z, ov, cy = ir.Flag("s"), ir.Flag("z"), ir.Flag("ov"), ir.Flag("cy")
 	less = op("xor", s, ov, bits=1)
+	# (the negations as conditions.py writes them: x == 0)
 	table = {
 		0x0: ir.const(0, 1), 0x8: ir.const(1, 1),
 		0x1: less, 0x2: op("or", less, z, bits=1), 0x3: op("or", z, cy, bits=1), 0x4: ov, 0x5: s, 0x6: z, 0x7: cy,
@@ -400,10 +502,10 @@ def condition(number):
 	number &= 0x0F
 	if number in table:
 		return table[number]
-	return op("xor", table[number - 8], ir.const(1, 1), bits=1)
+	return op("eq", table[number - 8], ir.const(0, 1), bits=1)
 
 
-def flags_byte(lifter):
+def flags_byte():
 	"""F as a byte: the six flags in their bits, and bits 3 and 5 from the SR."""
 	value = op("and", op("trunc", ir.Reg(SR_REST, 16), bits=8), ir.const(0xFF & ~FLAG_MASK, 8), bits=8)
 	for name, mask in FLAG_BITS.items():
@@ -481,9 +583,7 @@ def lift_more(lifter, instruction):
 		if destination.operand.mode == "register" and bits != 8:
 			result = op(operation, a, b, bits=bits)
 		else:
-			carry = lifter.temp(ir.Flag("cy"))
-			result = arithmetic(lifter, operation, a, b)
-			lifter.flag("cy", carry)
+			result = arithmetic(lifter, operation, a, b, carry=False)
 		destination.write(result)
 		return True
 	if mnemonic == "neg":
@@ -519,6 +619,7 @@ def lift_more(lifter, instruction):
 		number = operands[0].value & (7 if bits == 8 else 15)
 		mask = ir.const(1 << number, bits)
 		if mnemonic == "bit":
+			value = value if isinstance(value, ir.Temp) else lifter.temp(value)
 			lifter.flag("z", is_zero(op("and", value, mask, bits=bits)))
 			lifter.flag("h", 1)
 			lifter.flag("n", 0)
@@ -617,33 +718,30 @@ def lift_more(lifter, instruction):
 		else:
 			count = lifter.read_register(operands[0].reg or operands[0].text)
 			target = Access(lifter, operands[1], bits)
-		value = target.read()
-		f_in = lifter.temp(flags_byte(lifter))
-		name = f"{SHIFTS[mnemonic]}{bits}"
-		result = lifter.temp(op(f"helper:{name}", value, count, f_in, bits=bits))
-		f_out = lifter.temp(op(f"helper:{name}_f", value, count, f_in, bits=8))
-		set_flags_from(lifter, f_out)
-		target.write(result)
+		target.write(shift(lifter, SHIFTS[mnemonic], target.read(), count))
 		return True
 	if mnemonic in ("div", "divs"):
 		bits = instruction.size or width(instruction)
 		destination = Access(lifter, widened(operands[0], bits), bits * 2)
 		source = Access(lifter, operands[1], bits)
-		dividend, divisor = destination.read(), source.read()
-		f_in = lifter.temp(flags_byte(lifter))
+		# (V is the only flag it changes: the quotient does not fit, or the divisor is 0)
+		dividend, divisor = lifter.temp(destination.read()), lifter.temp(source.read())
 		name = f"{mnemonic}{bits}"
-		result = lifter.temp(op(f"helper:{name}", dividend, divisor, f_in, bits=bits * 2))
-		f_out = lifter.temp(op(f"helper:{name}_f", dividend, divisor, f_in, bits=8))
-		set_flags_from(lifter, f_out)
+		result = lifter.temp(op(f"helper:{name}", dividend, divisor, bits=bits * 2))
+		lifter.flag("ov", op(f"helper:{name}_overflow", dividend, divisor, bits=1))
 		destination.write(result)
 		return True
 	if mnemonic == "daa":
 		destination = Access(lifter, operands[0], 8)
-		value = destination.read()
-		f_in = lifter.temp(flags_byte(lifter))
-		result = lifter.temp(op("helper:daa", value, f_in, bits=8))
-		f_out = lifter.temp(op("helper:daa_f", value, f_in, bits=8))
-		set_flags_from(lifter, f_out)
+		# C, H and N say what was added or taken away before it: the digits' correction, and the new C and H; N
+		# stays
+		inputs = [lifter.temp(destination.read())] + [lifter.temp(ir.Flag(name)) for name in ("cy", "h", "n")]
+		result = lifter.temp(op("helper:daa", *inputs, bits=8))
+		lifter.flag("s", bit(result, 7))
+		lifter.flag("z", is_zero(result))
+		lifter.flag("h", op("helper:daa_half_carry", *inputs, bits=1))
+		lifter.flag("ov", parity_even(result))
+		lifter.flag("cy", op("helper:daa_carry", *inputs, bits=1))
 		destination.write(result)
 		return True
 	if mnemonic in REPEATING:
@@ -684,10 +782,10 @@ def lift_more(lifter, instruction):
 	if mnemonic in ("push", "pop") and len(operands) == 1 and operands[0].mode == "register" and 			(operands[0].reg or operands[0].text) in ("SR", "F"):
 		name = operands[0].reg or operands[0].text
 		if mnemonic == "push" and name == "F":
-			push(lifter, lifter.temp(flags_byte(lifter)), 8)
+			push(lifter, lifter.temp(flags_byte()), 8)
 		elif mnemonic == "push":
 			high = op("and", ir.Reg(SR_REST, 16), ir.const(0xFF00, 16), bits=16)
-			push(lifter, lifter.temp(op("or", high, op("zext", flags_byte(lifter), bits=16), bits=16)), 16)
+			push(lifter, lifter.temp(op("or", high, op("zext", flags_byte(), bits=16), bits=16)), 16)
 		else:
 			# POP SR: the flags and the rest of the SR, the register bank its RFP's, and the interrupts checked
 			# again (tl_op_POPWSR); POP F: the flags and F's bits 3 and 5

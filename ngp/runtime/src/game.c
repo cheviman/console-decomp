@@ -26,6 +26,7 @@
 
 #include "ngp/game.h"
 
+#include "ngp/console.h"
 #include "ngp/data_assets.h"
 
 #include <setjmp.h>
@@ -36,6 +37,19 @@
 
 ngp_game_host ngp_game;
 uint64_t ngp_game_interrupts, ngp_game_steps, ngp_game_objects_ended;
+uint64_t ngp_game_power_off_frame;
+
+/* The program left its path: the host's fault ends the run, and if it does not, this ends the process */
+static NGP_NORETURN void stop(const char *what, uint32_t address)
+{
+	if (ngp_game.fault)
+		ngp_game.fault(what, address);
+	fflush(NULL);
+	fprintf(stderr, "The program left its path (%s, at %06X), and the host did not end the run\n", what,
+		(unsigned)address);
+	fflush(stderr);
+	_Exit(3);
+}
 
 /* MAME's m_check_irqs as the core sets it (EI, RETI, a write of the SR); the chip has its own */
 static int check_irqs;
@@ -89,7 +103,9 @@ static void run_handler(uint32_t vector, int level)
 
 /* ---- the program's data ---- */
 
+#ifndef NGP_RAM_GUARD
 #define MAX_TABLE 0x10000u   /* the bytes of a table's copy, at most */
+#endif
 
 static const uint8_t no_data = 0;
 
@@ -116,8 +132,31 @@ const uint8_t *data_at(uint32_t address)
 	return &no_data;
 }
 
-/* Every table of the registry: a copy of the piece of its name and of the pieces that follow it without a gap.
-   NULL, or what failed */
+/* A table's copy, or NULL */
+static const void *table_copy(const game_table *table)
+{
+#ifdef NGP_RAM_GUARD
+	/* (its piece alone, and a closed page after its last byte) */
+	size_t size = 0;
+	const uint8_t *bytes = ngp_assets_piece(table->name, NULL, &size);
+
+	return ngp_ram_guard_table(table->name, table->address, bytes, size);
+#else
+	const size_t length = ngp_assets_run(table->address, MAX_TABLE);
+	uint8_t *copy = malloc(length + 4u);
+
+	if (!copy)
+		return NULL;
+	for (size_t offset = 0; offset < length; offset++)
+		copy[offset] = *ngp_assets_data_at(table->address + (uint32_t)offset);
+	/* (4 bytes of zeros past it: a wider read of its last element) */
+	memset(copy + length, 0, 4);
+	return copy;
+#endif
+}
+
+/* Every table of the registry: a copy of the piece of its name and of the pieces that follow it without a gap (with
+   NGP_RAM_GUARD, of its piece alone). NULL, or what failed */
 static const char *load_tables(void)
 {
 	static char problem[200];
@@ -126,8 +165,6 @@ static const char *load_tables(void)
 	{
 		const game_table *table = &game_tables[index];
 		uint32_t address;
-		size_t length;
-		uint8_t *copy;
 
 		if (!ngp_assets_piece(table->name, &address, NULL))
 		{
@@ -140,18 +177,12 @@ static const char *load_tables(void)
 				table->name, (unsigned)table->address, (unsigned)address);
 			return problem;
 		}
-		length = ngp_assets_run(address, MAX_TABLE);
-		/* (4 bytes of zeros past it: a wider read of its last element) */
-		copy = malloc(length + 4u);
-		if (!copy)
+		*table->data = table_copy(table);
+		if (!*table->data)
 		{
 			snprintf(problem, sizeof(problem), "no memory for the program's table %s", table->name);
 			return problem;
 		}
-		memset(copy, 0, length + 4u);
-		for (size_t offset = 0; offset < length; offset++)
-			copy[offset] = *ngp_assets_data_at(address + (uint32_t)offset);
-		*table->data = copy;
 	}
 	return NULL;
 }
@@ -283,22 +314,91 @@ void ngp_unknown_call(uint32_t address, uint32_t at)
 	ngp_game.fault("a call through a register to code no scenario reached", address);
 }
 
-/* The end of a function that returns a value and ends in a switch over a jump through a register's targets:
-   only a target no scenario went to gets here */
+/* ---- the copies of code ---- */
+
+ngp_wrong_copy ngp_game_wrong_copy;
+
+static void make_copy(uint32_t to, uint32_t length)
+{
+	const char *problem;
+
+	memset(&ngp_board.main_ram[to - 0x4000u], 0, length);
+	problem = ngp_copies_made(&ngp_code_copies, to, length);
+	if (problem)
+		ngp_game.fault(problem, to);
+}
+
+void ngp_code_copied(uint32_t to, uint32_t length)
+{
+	ngp_wrong_copy *wrong = &ngp_game_wrong_copy;
+
+	to &= 0xFFFFFFu;
+	if (to < 0x4000u || length == 0 || length > 0x3000u || to - 0x4000u > 0x3000u - length)
+	{
+		ngp_game.fault("a copy of code outside the work RAM", to);
+		return;
+	}
+	if (++wrong->calls == wrong->number)
+	{
+		wrong->gone_wrong = 1;
+		if (wrong->late)
+		{
+			wrong->to = to;
+			wrong->length = length;
+		}
+		return;
+	}
+	make_copy(to, length);
+}
+
+void ngp_game_frame_ended(void)
+{
+	const uint32_t length = ngp_game_wrong_copy.length;
+
+	if (length)
+	{
+		ngp_game_wrong_copy.length = 0;
+		make_copy(ngp_game_wrong_copy.to, length);
+	}
+}
+
+int ngp_game_take_wrong_copy(const char *number, const char *how)
+{
+	char *end;
+	const unsigned long long found = *number >= '1' && *number <= '9' ? strtoull(number, &end, 10) : 0;
+
+	if (!found || *end || (strcmp(how, "missing") && strcmp(how, "late")))
+		return 0;
+	ngp_game_wrong_copy.number = found;
+	ngp_game_wrong_copy.late = !strcmp(how, "late");
+	return 1;
+}
+
 void ngp_trace_function(uint32_t address)
 {
+	ngp_last_function = address;
 	if (ngp_game.trace)
 		ngp_game.trace(address);
 }
 
-void unreachable(void)
+/* The end of a function that returns a value and ends in a switch over a jump through a register's targets:
+   only a target no scenario went to gets here */
+NGP_NORETURN void ngp_unreachable(void)
 {
-	ngp_game.fault("a jump through a register to a target no scenario went to", 0);
+	stop("a jump through a register to a target no scenario went to", 0);
 }
 
-void ngp_invalid_jump(uint32_t address)
+NGP_NORETURN void ngp_invalid_jump(uint32_t address)
 {
-	ngp_game.fault("a jump through a register to code no scenario reached", address);
+	stop("a jump through a register to code no scenario reached", address);
+}
+
+NGP_NORETURN void ngp_power_off(void)
+{
+	ngp_game_power_off_frame = ngp_console_frame();
+	if (ngp_game.power_off)
+		ngp_game.power_off();
+	stop("the console went off", 0);
 }
 
 /* LDC's control registers, as MAME's core numbers them: DMAS0-3 at 00-0C, DMAD0-3 at 10-1C (32 bits), DMAC0-3

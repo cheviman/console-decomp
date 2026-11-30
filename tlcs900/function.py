@@ -20,11 +20,17 @@ jump through a register is a ComputedJump to its effective address (a function t
 target ngpref --jumps saw); a call is a Call, through a register with the targets it saw; SWI is
 Effect("swi", n) (the runtime pushes the PC and the SR and runs the vector's handler), but a system call (the
 BIOS's SWI 1), which is its handler's instructions, a call of its routine and the SR put back; RET a Return, RETI an InterruptReturn; an object's end (the SP set back to the object loop's) Effect("object_end").
+A function that the host does (the console going off) is its Effect alone, and where the code goes on to what the
+program leaves out, Effect("invalid_jump"), with which the runtime stops.
+The LDIR that copies code of the program to the RAM is Effect("code_copied", to, length), which copies nothing, and what it leaves in the registers.
+A PUSH SR or F that a POP of the same function takes back keeps each flag in a place of its own (split_saved_flags).
 """
+import copy
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "core"))
+from decompiler import stack  # noqa: E402
 from decompiler.function import Block, Function  # noqa: E402
 from v60 import ir  # noqa: E402
 
@@ -56,6 +62,137 @@ def sr_writes(statements):
 	return written
 
 
+def saved_flags_place(function, pushes, pops):
+	"""The lowest stack slot of the function where the POPs of SR or F at 'pops' all take back what the PUSHes at
+	'pushes' saved, else None: they all reach one slot, at one width, nothing else reads or writes any part of it
+	from a PUSH to its POP nor reads what it left after, no way to a POP goes around the PUSHes, and the function's
+	stack can be slots. Worked out on a copy, with the stack's own analysis (decompiler/stack.py)."""
+	slots = copy.deepcopy(function)
+	try:
+		stack.slots(slots)
+	except stack.StackError:
+		return None
+	if stack.leftovers(slots):
+		return None
+	saves, restores, others, lowest = set(), set(), {}, 0
+	for block in slots.blocks.values():
+		for statement in block.statements + [block.end]:
+			origin = getattr(statement, "origin", None)
+			if isinstance(statement, ir.SetStack):
+				lowest = min(lowest, statement.offset)
+				place = (statement.offset, statement.bits)
+				if origin in pushes:
+					saves.add(place)
+				else:
+					others.setdefault(id(statement), []).append((place, True))
+			for expression in ir.statement_expressions(statement):
+				for node in ir.walk(expression):
+					if isinstance(node, ir.Op) and node.name == "stack_address":
+						return None
+					if isinstance(node, ir.Stack):
+						lowest = min(lowest, node.offset)
+						if origin in pops:
+							restores.add((node.offset, node.bits))
+						else:
+							others.setdefault(id(statement), []).append(((node.offset, node.bits), False))
+	if len(saves) != 1 or saves != restores:
+		return None
+	offset, bits = saves.pop()
+	if offset >= 0:
+		return None
+	# what the PUSH saved, followed on: to its POP nothing else touches the place, and after it nothing reads it
+	# until another PUSH
+	pending, seen = [], set()
+
+	def follow(label, start, held):
+		block = slots.blocks[label]
+		for statement in (block.statements + [block.end])[start:]:
+			origin = getattr(statement, "origin", None)
+			if origin in pushes and isinstance(statement, ir.SetStack):
+				return True
+			for (other, width), write in others.get(id(statement), ()):
+				if (held or not write) and other < offset + bits // 8 and offset < other + width // 8:
+					return False
+			held = held and origin not in pops
+		pending.extend((successor, 0, held) for successor in block.successors())
+		return True
+	for label, block in slots.blocks.items():
+		pending += [(label, index + 1, True) for index, statement in enumerate(block.statements)
+		            if isinstance(statement, ir.SetStack) and getattr(statement, "origin", None) in pushes]
+	while pending:
+		step = pending.pop()
+		if step not in seen:
+			seen.add(step)
+			if not follow(*step):
+				return None
+	# every way from the start meets a PUSH before a POP
+	pending, seen = [function.entry], set()
+	while pending:
+		label = pending.pop()
+		if label in seen:
+			continue
+		seen.add(label)
+		block = function.blocks[label]
+		for statement in block.statements:
+			origin = getattr(statement, "origin", None)
+			if origin in pops:
+				return None
+			if origin in pushes:
+				break
+		else:
+			pending += block.successors()
+	return lowest
+
+
+def split_saved_flags(function, pushes, pops):
+	"""The flags a PUSH SR or F saves and a POP takes back (saved_flags_place), each in a slot of its own below the
+	function's, and the word pushed with the SR's other bits alone: the data flow takes a slot's byte as one, so one
+	flag read after the POP, or the SR's IFF and RFP, read all six before the PUSH. Returns whether it did."""
+	if not pushes or not pops:
+		return False
+	lowest = saved_flags_place(function, pushes, pops)
+	if lowest is None:
+		return False
+	slots = {name: lowest - 4 * (number + 1) for number, name in enumerate(lift.FLAGS)}
+
+	def no_flags(node):
+		return ir.Const(0, 1) if isinstance(node, ir.Flag) else None
+	for block in function.blocks.values():
+		statements = []
+		for statement in block.statements:
+			origin = getattr(statement, "origin", None)
+			if origin in pops and isinstance(statement, ir.SetFlag):
+				statement.value = ir.Op("trunc", (ir.Stack(slots[statement.name], 8),), 1)
+			elif origin in pops and isinstance(statement, ir.SetReg) and statement.index == lift.SR_REST:
+				statement.value = ir.op("and", (statement.value, ir.const(0xFFFF & ~lift.FLAG_MASK, 16)), 16)
+			elif origin in pushes and isinstance(statement, ir.SetTemp) 					and any(isinstance(node, ir.Flag) for node in ir.walk(statement.value)):
+				for name in lift.FLAGS:
+					save = ir.SetStack(slots[name], ir.Op("zext", (ir.Flag(name),), 8), 8)
+					save.origin = origin
+					statements.append(save)
+				ir.map_statement(statement, no_flags)
+			statements.append(statement)
+		block.statements = statements
+	return True
+
+
+def code_copied(lifter, instruction):
+	"""An LDIR that copies code to the RAM: where and how much, as the registers have it, and what the LDIR leaves
+	in them and in the flags (S, Z and C stay)."""
+	if instruction.mnemonic != "ldir":
+		raise lift.Unsupported(f"{instruction.address:06X}: {instruction.text} (a copy of code is an LDIR)")
+	code = (instruction.prefix or 0x83) & 0x07
+	source, destination = lift.CODES32[code], lift.CODES32[code - 1]
+	length = lifter.temp(ir.op("zext", [lifter.read_register("BC")], 32))
+	to = lifter.temp(lifter.read_register(destination))
+	lifter.emit(ir.Effect("code_copied", (to, length)))
+	for name in (destination, source):
+		lifter.write_register(name, ir.op("add", [lifter.read_register(name), length], 32))
+	lifter.write_register("BC", ir.const(0, 16))
+	for flag in ("h", "n", "ov"):
+		lifter.flag(flag, 0)
+
+
 def leaders(program):
 	"""Where blocks start: the entries, every target, the instruction after anything that branches, jumps,
 	returns or calls, and every block instruction (it branches back to itself)."""
@@ -77,12 +214,22 @@ class Builder:
 	"""Lifts the functions of a tlcs900/analysis.Program, each instruction in its register bank (banks)."""
 
 	def __init__(self, program, banks, waits=(), slots=None, redirects=None, system_calls=None, object_ends=(),
-	             system_call_code=(), pushed_returns=None):
+	             system_call_code=(), pushed_returns=None, code_copies=(), copied_handlers=None,
+	             host_functions=None, stops=()):
 		self.program = program
+		# {a function's address: the effect it is}: what the host does in its place (its code is not lifted)
+		self.host_functions = dict(host_functions or {})
+		# where code starts that the program leaves out, reached by a jump or run into in code it keeps
+		self.stops = {address & MASK for address in stops}
+		# the LDIRs that copy code of the program to the RAM, where it runs: the C has that code as functions, so
+		# no byte of it is copied, and the runtime is told where it would be
+		self.code_copies = {address & MASK for address in code_copies}
 		# {address of a RET: (the long it goes through, its targets, the two PUSHWs before it)}: the BIOS's
 		# handlers go to the game's vectors by pushing one (PUSHW (A+2), PUSHW (A)) and returning into it: the
-		# RET is a jump through the long at A to the targets ngpref --jumps saw, and the pushes are not written
+		# RET is a jump through the long at A to its targets, and the pushes are not written
 		self.pushed_returns = dict(pushed_returns or {})
+		# {where a handler runs from, in its copy in the RAM: the function it is a copy of}
+		self.copied_handlers = dict(copied_handlers or {})
 		self.vector_pushes = {push for _, _, pushes in self.pushed_returns.values() for push in pushes}
 		# the BIOS's SWI 1 handler's instructions before it pushes the way back and returns into the routine
 		self.system_call_code = list(system_call_code)
@@ -109,6 +256,11 @@ class Builder:
 	def build(self, entry):
 		body = self.program.bodies[entry]
 		function = Function(entry, self.program.names[entry])
+		if entry in self.host_functions:
+			block = function.blocks[entry] = Block(entry, [ir.Effect(self.host_functions[entry])], ir.Return())
+			block.addresses.append(entry)
+			block.statements[0].origin = block.end.origin = entry
+			return function
 		self.extra_blocks = []
 		order = sorted(body)
 		current = None
@@ -123,6 +275,13 @@ class Builder:
 				current = Block(address)
 				function.blocks[address] = current
 			current.addresses.append(address)
+			if address in self.stops:
+				stop = ir.Effect("invalid_jump", (ir.const(address, 32), ir.const(address, 32)))
+				current.end = ir.Return()
+				stop.origin = current.end.origin = address
+				current.statements.append(stop)
+				current = None
+				continue
 			before = len(current.statements)
 			self.lift(function, current, instruction)
 			for statement in current.statements[before:]:
@@ -156,6 +315,10 @@ class Builder:
 		for block in self.extra_blocks:
 			function.blocks[block.label] = block
 		self.close_transfers(function)
+		saved = {name: {address for address, instruction in body.items() if instruction.mnemonic == name
+		                and (instruction.operands[0].reg or instruction.operands[0].text) in ("SR", "F")}
+		         for name in ("push", "pop")}
+		split_saved_flags(function, saved["push"], saved["pop"])
 		return function
 
 	def transfer(self, entry, target):
@@ -209,7 +372,8 @@ class Builder:
 			where = pc_bits(lifter.temp(ir.Load(ir.const(pointer, 32), 32)))
 			block.statements += lifter.statements
 			if targets:
-				block.end = ir.Switch(where, {target: target for target in targets})
+				# (a handler that runs from its copy in RAM is the function it was copied from)
+				block.end = ir.Switch(where, {target: self.copied_handlers.get(target, target) for target in targets})
 			else:
 				block.statements.append(ir.Effect("invalid_jump", (where, ir.const(address, 32))))
 				block.end = ir.Return()
@@ -222,6 +386,10 @@ class Builder:
 			block.end = ir.Return()
 			return
 		lifter.prefix = f"t{address:06X}_"
+		if address in self.code_copies:
+			code_copied(lifter, instruction)
+			block.statements += lifter.statements
+			return
 		if lift.lift_data(lifter, instruction):
 			block.statements += sr_writes(lifter.statements)
 			if lifter.repeat is not None:

@@ -112,6 +112,9 @@ void ns_use_decompiled(const ns_decompiled *program);
    decompiled program keeps in its variables */
 void ns_state_skip(unsigned first, unsigned last);
 
+/* The runtime's T6W28 as it is now, and the samples it has made (from time 0) */
+void ns_t6w28_state(struct ngp_t6w28 *chip, uint64_t *made);
+
 /* The runtime's T6W28 (ngp/t6w28.h), run beside MAME's with the same writes and the same runs of samples: the
    values (two a sample) where it gave another than MAME's since ns_attach */
 uint64_t ns_t6w28_unlike(void);

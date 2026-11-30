@@ -15,11 +15,17 @@
  *                    it may be missing, in which case there are no code places
  *      FILE.txt      each piece's section, [NAME], and its bytes as typed items, one kind a line:
  *                      u8 0x0A ...   u16 0x1234 ...   u32 0x00010000 ...   (lowest byte first, as the TMP95C061)
- *                      ref NAME[+0xNN] ...   the address of a piece or of a code place
+ *                      ref NAME[+0xNN] ...   the address of a piece or of a code place: 4 bytes
+ *                      ref24 NAME[+0xNN] ... the same in 3 bytes
+ *                      ref16 NAME[+0xNN] ... the low word of one in 200000-20FFFF: 2 bytes
+ *                      dist16 NAME FROM      how far NAME is from FROM, 0 to FFFF: 2 bytes (each may have its +0xNN)
  *                      hex 0011AABB...       bytes as they are
  *                      text "..."            characters, \xNN for any byte
  *                    and comments ('#') and blank lines
- *    Every piece the index names must have its section; no two pieces may share a byte.
+ *      follows.txt   a pair of pieces a line, SECOND FIRST: what reads FIRST goes on into SECOND, which must start
+ *                    where FIRST ends; it may be missing, in which case none are checked
+ *    Every piece the index names must have its section; no two pieces may share a byte. An address or a distance that
+ *    does not fit its item is refused, never cut.
  */
 #include "ngp/data_assets.h"
 
@@ -27,8 +33,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define PROBLEM_SIZE 256
+#define PROBLEM_SIZE 1400   /* (a path, and what is wrong there) */
 #define PATH_SIZE    1024
+#define LOW_WORDS    0x200000   /* where the addresses ref16 has the low word of are (64 KB) */
 
 typedef struct
 {
@@ -162,17 +169,24 @@ static int64_t address_of(char *text)
 {
 	char *plus = strchr(text, '+');
 	const named_address *found;
-	uint32_t offset = 0;
+	unsigned long offset = 0;
 
 	if (plus)
 	{
+		char *end;
+
+		/* (strtoul takes spaces and signs) */
+		if (plus[1] != '0' || plus[2] != 'x')
+			return -1;
+		offset = strtoul(plus + 1, &end, 16);
+		if (end == plus + 2 || *end)
+			return -1;
 		*plus = '\0';
-		offset = (uint32_t)strtoul(plus + 1, NULL, 16);
 	}
 	found = named(text);
 	if (plus)
 		*plus = '+';
-	return found ? (int64_t)found->address + offset : -1;
+	return found ? (int64_t)found->address + (int64_t)offset : -1;
 }
 
 /* ---- the items ---- */
@@ -194,6 +208,55 @@ static int put(writer *into, uint32_t value, int bytes)
 	}
 	for (int at = 0; at < bytes; at++)
 		into->data[into->size++] = (uint8_t)(value >> (8 * at));
+	return 1;
+}
+
+/* A pointer item's names, the rest of the line at 'at' (ref, ref24, ref16 or dist16), in 'bytes' bytes each */
+static int read_names(writer *into, char *at, const char *kind, int bytes, const char *where)
+{
+	const int distance = strcmp(kind, "dist16") == 0;
+	const int64_t limit = (int64_t)1 << (8 * bytes);
+	int64_t first = 0;
+	unsigned count = 0;
+	char *word;
+
+	while ((word = next_word(&at)) != NULL)
+	{
+		const int64_t address = address_of(word);
+		int64_t value = address;
+
+		if (address < 0)
+		{
+			snprintf(problem, sizeof(problem), "%s: no piece or code place is named %s", where, word);
+			return 0;
+		}
+		count++;
+		if (distance && count == 1)
+		{
+			first = address;
+			continue;
+		}
+		if (distance && count > 2)
+			break;
+		if (distance)
+			value = first - address;
+		else if (strcmp(kind, "ref16") == 0)
+			value = address - LOW_WORDS;
+		if (value < 0 || value >= limit)
+		{
+			snprintf(problem, sizeof(problem), distance ? "%s: %s is too far, or past the other, for a %s"
+				: "%s: %s is at no address of a %s", where, word, kind);
+			return 0;
+		}
+		if (!put(into, (uint32_t)value, bytes))
+			return 0;
+	}
+	if (distance ? count != 2 : count == 0)
+	{
+		snprintf(problem, sizeof(problem), distance ? "%s: a %s is not of two names" : "%s: a %s has no name", where,
+			kind);
+		return 0;
+	}
 	return 1;
 }
 
@@ -237,21 +300,11 @@ static int read_item(writer *into, char *line, const char *where)
 		return 1;
 	}
 	if (strcmp(kind, "ref") == 0)
-	{
-		while ((word = next_word(&at)) != NULL)
-		{
-			const int64_t address = address_of(word);
-
-			if (address < 0)
-			{
-				snprintf(problem, sizeof(problem), "%s: no piece or code place is named %s", where, word);
-				return 0;
-			}
-			if (!put(into, (uint32_t)address, 4))
-				return 0;
-		}
-		return 1;
-	}
+		return read_names(into, at, kind, 4, where);
+	if (strcmp(kind, "ref24") == 0)
+		return read_names(into, at, kind, 3, where);
+	if (strcmp(kind, "ref16") == 0 || strcmp(kind, "dist16") == 0)
+		return read_names(into, at, kind, 2, where);
 	if (strcmp(kind, "hex") == 0)
 	{
 		const char *digits = skip_spaces(at);
@@ -477,6 +530,46 @@ static int read_group(const char *folder, const char *group)
 	return ok;
 }
 
+/* The pieces are loaded: the ones that must come right after another do */
+static int check_follows(const char *folder)
+{
+	char path[PATH_SIZE], *text, *at, *line;
+	int ok = 1;
+
+	snprintf(path, sizeof(path), "%s/pieces/follows.txt", folder);
+	if ((text = read_file(path, NULL)) == NULL)
+		return 1;
+	for (at = text; ok && (line = next_line(&at)) != NULL;)
+	{
+		char *words = line, *second = next_word(&words), *first = next_word(&words);
+		const named_address *of_second, *of_first;
+
+		if (!second || *second == '#')
+			continue;
+		if (!first || next_word(&words))
+		{
+			snprintf(problem, sizeof(problem), "%s: the line of %s is not of two pieces", path, second);
+			ok = 0;
+			break;
+		}
+		of_second = named(second);
+		of_first = named(first);
+		if (!of_second || !of_second->of || !of_first || !of_first->of)
+		{
+			snprintf(problem, sizeof(problem), "%s: %s is no piece", path,
+				of_second && of_second->of ? first : second);
+			ok = 0;
+		}
+		else if (of_first->address + of_first->of->size != of_second->address)
+		{
+			snprintf(problem, sizeof(problem), "the data's piece %s does not come right after %s", second, first);
+			ok = 0;
+		}
+	}
+	free(text);
+	return ok;
+}
+
 /* ---- the program's data ---- */
 
 static const piece *piece_at(uint32_t address)
@@ -586,6 +679,11 @@ const char *ngp_assets_load(const char *folder)
 			free_all();
 			return problem;
 		}
+	}
+	if (!check_follows(folder))
+	{
+		free_all();
+		return problem;
 	}
 	loaded = 1;
 	return NULL;
