@@ -2,9 +2,9 @@
  *    Name:        sound_cpu.h
  *    Description: runs a Neo Geo Pocket Color game's decompiled Z80 sound program on the console's time, with the
  *                 timing model's rules (sound_cpu.c)
- *    Version:     0.1.0
+ *    Version:     0.2.0
  *    Created:     29-11-2026
- *    Modified:    29-11-2026
+ *    Modified:    30-11-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -46,8 +46,8 @@ void ngp_sound_attach(uint64_t time, const ngp_sound_host *host);
 void ngp_sound_run(uint64_t time);           /* the program, while the console lets it, up to 'time' */
 void ngp_sound_start(uint64_t time);         /* 0000B9 = 55: the Z80 starts from its reset, its IRQ cleared */
 void ngp_sound_stop(uint64_t time);          /* 0000B9 = AA */
-void ngp_sound_nmi(uint64_t time);           /* 0000BA */
-void ngp_sound_irq(uint64_t time);           /* timer 3's output rose: the Z80's IRQ raised */
+void ngp_sound_nmi(uint64_t time);           /* 0000BA: its handler runs at once, between two turns */
+void ngp_sound_irq(uint64_t time);           /* timer 3's output rose: the Z80's IRQ raised, and taken as the NMI is */
 
 uint64_t ngp_sound_now(void);                /* when the block running does what it does */
 uint64_t ngp_sound_cycles(void);             /* the Z80's cycles so far */

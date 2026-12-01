@@ -2,15 +2,15 @@
  *    Name:        sound_cpu.c
  *    Description: runs a Neo Geo Pocket Color game's decompiled Z80 sound program on the console's time: the
  *                 timing model (ngp/sound_cpu.h, sound/support.h)
- *    Version:     0.1.0
+ *    Version:     0.2.0
  *    Created:     29-11-2026
- *    Modified:    29-11-2026
+ *    Modified:    30-11-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
  *    The sound program is C (arcade-decomp's decompile_sound.py) and keeps the Z80's time itself: every basic
  *    block of the original starts with z80_block(cycles). The rules, which ngpref keeps for MAME's Z80 with
- *    --sound-timing, as SegaSonic's runtime and s32ref do:
+ *    --sound-timing, are SegaSonic's runtime's and s32ref's, but for the ones of the loop's top and of the start:
  *      - the Z80's time moves on by each block's cycles (arcade-decomp's z80/timing.py), a condition's longer way
  *        its extra ones, every round of a block move but its last 21;
  *      - when a block starts, the NMI the TLCS-900/H asked for is taken (11 cycles; IFF1 off, kept in IFF2 for
@@ -18,8 +18,15 @@
  *        ended the block before): 13 cycles, then the handler; after it returns the same is looked at again;
  *      - everything a block reads and writes happens at the time it starts;
  *      - the console runs the program whenever its time moves on: from its reset once the TLCS-900/H lets the Z80
- *        run, then the main loop a turn at a time until the Z80's time is past the console's (the loop's top is
- *        where it waits); stopped, the Z80 waits there; started again, it starts from its reset;
+ *        run, then the main loop a turn at a time until the Z80's time is past the console's. At the loop's top it
+ *        takes the interrupts asked for, then waits there if its time is past, and else starts a turn. Stopped, the
+ *        Z80 waits there; started again, it starts from its reset;
+ *      - an NMI and an IRQ are taken when they are asked for, at the loop's top: the Z80 may have run a whole turn
+ *        ahead of the console's time, which can be longer than a frame, and the original answers in the middle of
+ *        it. (One taken only at the next turn answers too late, and a second one asked for before it is lost: the
+ *        line is one flag.) The handler's time goes after that turn;
+ *      - an IRQ asked for before the Z80's time of its start's write to a port is lost: that write takes the line
+ *        down, and the start runs with the interrupts off;
  *      - the driver's restart (its NMI's command 0, sound_restart): the Z80 goes back to its reset, out of the
  *        NMI and the calls it was in.
  *    The registers the program's functions share (its registers.h) are kept around an interrupt's handler, which
@@ -51,6 +58,7 @@ static struct
 	int nmi;                  /* an NMI the TLCS-900/H asked for, not taken yet */
 	int enabled;              /* the TLCS-900/H lets the Z80 run */
 	int started;              /* past its reset: the main loop runs */
+	uint64_t line_down;       /* when its start last took the IRQ's line down */
 	int depth;                /* interrupts' handlers running */
 	jmp_buf restart;
 } z80;
@@ -61,7 +69,8 @@ static uint64_t z80_time(uint64_t time)
 	return (time + Z80_PERIOD - 1u) / Z80_PERIOD * Z80_PERIOD;
 }
 
-void z80_block(int cycles)
+/* The NMI asked for, then the IRQ if the Z80 takes one, until there is nothing more to take */
+static void take_interrupts(void)
 {
 	for (;;)
 	{
@@ -89,6 +98,11 @@ void z80_block(int cycles)
 		sound_registers_pop();
 		z80.depth--;
 	}
+}
+
+void z80_block(int cycles)
+{
+	take_interrupts();
 	z80.after_ei = 0;
 	z80.access = z80.clock;
 	z80.clock += (uint64_t)cycles * Z80_PERIOD;
@@ -169,6 +183,8 @@ void port_out(uint8_t port, uint8_t value)
 {
 	(void)port;
 	(void)value;
+	if (!z80.started)
+		z80.line_down = z80.access;
 	z80.line = 0;
 	z80.host->int5(0);
 }
@@ -228,6 +244,7 @@ void ngp_sound_attach(uint64_t time, const ngp_sound_host *host)
 	z80.iff1 = z80.iff2 = 0;
 	z80.after_ei = z80.line = z80.nmi = 0;
 	z80.enabled = z80.started = 0;
+	z80.line_down = 0;
 	z80.depth = 0;
 	memset(loop_registers, 0, sizeof(loop_registers));
 }
@@ -244,11 +261,16 @@ void ngp_sound_run(uint64_t time)
 		z80.started = 0;
 	if (!z80.started)
 	{
-		z80.started = 1;
 		SoundReset();
+		z80.started = 1;
 	}
-	while (z80.clock < time)
+	for (;;)
+	{
+		take_interrupts();
+		if (z80.clock >= time)
+			break;
 		SoundMainLoop();
+	}
 }
 
 void ngp_sound_start(uint64_t time)
@@ -274,12 +296,16 @@ void ngp_sound_nmi(uint64_t time)
 {
 	ngp_sound_run(time);
 	z80.nmi = 1;
+	ngp_sound_run(time);      /* (its handler, between two turns. Stopped, the Z80 takes nothing) */
 }
 
 void ngp_sound_irq(uint64_t time)
 {
 	ngp_sound_run(time);
+	if (time < z80.line_down)
+		return;
 	z80.line = 1;
+	ngp_sound_run(time);
 }
 
 uint64_t ngp_sound_now(void)

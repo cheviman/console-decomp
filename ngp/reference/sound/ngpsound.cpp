@@ -4,7 +4,7 @@
  *                 DACs, on the console's time (ngpsound.h)
  *    Version:     0.1.0
  *    Created:     26-11-2026
- *    Modified:    27-11-2026
+ *    Modified:    30-11-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -173,8 +173,10 @@ uint8_t *g_shared_ram = nullptr;            // the 4 KB both CPUs see, for the s
 // runtime's sound_cpu.c, kept around MAME's core by its instruction hook, as arcade-decomp's s32sound.cpp keeps
 // them. The time is the model's: every block of the table adds its cycles when it starts, a condition's longer way
 // its extra ones; the NMI and the IRQ are taken only where a block starts (this code pushes the address and jumps
-// to the handler itself: the core never sees the lines); every access happens at its block's start; the console
-// stops the Z80 where the main loop's top finds its time past the console's. ----
+// to the handler itself: the core never sees the lines); every access happens at its block's start. At the main
+// loop's top the Z80 takes the interrupts asked for, then stops if its time is past the console's, and else starts a
+// turn; an NMI or an IRQ asked for brings it there at once. An IRQ asked for before the time of the start's write to a
+// port is lost (that write takes the line down). ----
 
 struct block_timing
 {
@@ -200,6 +202,8 @@ struct
 	bool rewind = false;            // the core fetched the loop top's opcode before it stopped
 	bool line = false;              // the IRQ
 	bool nmi = false;               // an NMI asked for, not taken yet
+	bool started = false;           // past its reset: it has come to the main loop's top
+	uint64_t line_down = 0;         // when its start last took the IRQ's line down (master clocks)
 	int previous = -1;
 	uint8_t previous_opcode = 0;
 	const block_timing *current = nullptr;
@@ -393,25 +397,23 @@ uint8_t z80_byte(uint16_t address)
 	return g_shared_ram && address < 0x1000 ? g_shared_ram[address] : uint8_t(0);
 }
 
+// something asked for that the Z80 takes now: the NMI, or the IRQ if it lets interrupts in
+bool takes_interrupt()
+{
+	return g_model.nmi || (g_model.line && g_z80->interrupts_on() && g_model.previous_opcode != 0xFB);
+}
+
 // a block starts at 'pc': the NMI asked for, then the IRQ if the Z80 takes one, then the block's time
 void start_block(uint16_t pc)
 {
-	for (;;)
+	while (takes_interrupt())
 	{
-		if (g_model.nmi)
-		{
+		const bool nmi = g_model.nmi;
+		if (nmi)
 			g_model.nmi = false;
-			g_z80->interrupt_to(0x66, true);
-			pc = 0x66;
-			g_model.clock += kNmiCycles;
-			g_model.previous_opcode = 0;
-			continue;
-		}
-		if (!g_z80->interrupts_on() || g_model.previous_opcode == 0xFB || !g_model.line)
-			break;
-		g_z80->interrupt_to(g_model.irq, false);
-		pc = g_model.irq;
-		g_model.clock += kInterruptCycles;
+		pc = nmi ? uint16_t(0x66) : g_model.irq;
+		g_z80->interrupt_to(pc, nmi);
+		g_model.clock += nmi ? kNmiCycles : kInterruptCycles;
 		g_model.previous_opcode = 0;
 	}
 	const auto found = g_model.blocks.find(pc);
@@ -457,15 +459,16 @@ void on_instruction(ns::offs_t address)
 			unsigned(previous), unsigned(pc));
 		throw std::runtime_error(text);
 	}
+	if (pc == 0x0000)
+		g_model.started = false;
 	if (g_model.blocks.count(pc))
 	{
 		const block_timing *last = g_model.current;
 		if (last != nullptr && previous == last->last && pc != uint16_t(last->last + last->length))
 			g_model.clock += uint64_t(last->extra);
-		// (coming back there from an interrupt's RETI or the NMI's RETN is not coming to the top)
-		const bool from_interrupt = previous >= 0 && z80_byte(uint16_t(previous)) == 0xED
-			&& (z80_byte(uint16_t(previous + 1)) == 0x4D || z80_byte(uint16_t(previous + 1)) == 0x45);
-		if (pc == g_model.loop && board_time(g_model.clock) >= g_model.until && !from_interrupt)
+		if (pc == g_model.loop)
+			g_model.started = true;
+		if (pc == g_model.loop && board_time(g_model.clock) >= g_model.until && !takes_interrupt())
 		{
 			g_model.stop = true;
 			g_model.rewind = true;
@@ -489,7 +492,7 @@ void run_model(uint64_t until)
 	}
 	if (g_model.rewind)
 	{
-		if (board_time(g_model.clock) >= until)
+		if (board_time(g_model.clock) >= until && !takes_interrupt())
 			return;
 		g_z80->restart_at(g_model.loop);
 		g_model.rewind = false;
@@ -603,6 +606,8 @@ extern "C" void ns_attach(uint64_t time, uint8_t *shared_ram, const ns_host *hos
 	g_z80->space(ns::AS_IO).read = [](ns::offs_t) -> uint8_t { return uint8_t(0); };
 	g_z80->space(ns::AS_IO).write = [host](ns::offs_t, uint8_t) {
 		g_z80->set_input_line(ns::INPUT_LINE_IRQ0, ns::CLEAR_LINE);
+		if (!g_model.started)
+			g_model.line_down = board_time(g_model.access);
 		g_model.line = false;
 		host->int5(0);
 	};
@@ -643,7 +648,8 @@ extern "C" void ns_attach(uint64_t time, uint8_t *shared_ram, const ns_host *hos
 	std::memset(g_executed, 0, sizeof(g_executed));
 	g_mix.clear();
 	g_model.clock = z80_time(time);
-	g_model.line = g_model.nmi = g_model.stop = g_model.rewind = false;
+	g_model.line = g_model.nmi = g_model.stop = g_model.rewind = g_model.started = false;
+	g_model.line_down = 0;
 	g_model.previous = -1;
 	g_model.previous_opcode = 0;
 	g_model.current = nullptr;
@@ -705,7 +711,7 @@ extern "C" void ns_z80_start(uint64_t time)
 	if (g_model.on)
 	{
 		g_model.clock = std::max(g_model.clock, z80_time(time));
-		g_model.line = g_model.nmi = g_model.rewind = false;
+		g_model.line = g_model.nmi = g_model.rewind = g_model.started = false;
 		g_model.previous = -1;
 		g_model.previous_opcode = 0;
 		g_model.current = nullptr;
@@ -744,6 +750,7 @@ extern "C" void ns_z80_nmi(uint64_t time)
 	if (g_model.on)
 	{
 		g_model.nmi = true;
+		run_model(time);        // (its handler, between two turns. Stopped, the Z80 takes nothing)
 		return;
 	}
 	g_z80->set_input_line(ns::INPUT_LINE_NMI, ns::ASSERT_LINE);
@@ -763,7 +770,10 @@ extern "C" void ns_z80_irq(uint64_t time)
 	run_to(time);
 	if (g_model.on)
 	{
+		if (time < g_model.line_down)
+			return;
 		g_model.line = true;
+		run_model(time);
 		return;
 	}
 	g_z80->set_input_line(ns::INPUT_LINE_IRQ0, ns::ASSERT_LINE);
