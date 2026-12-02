@@ -108,6 +108,15 @@ typedef struct ns_decompiled
 
 void ns_use_decompiled(const ns_decompiled *program);
 
+/* From now on (the decompiled C owns the run) every start of the Z80 is the decompiled program's, and the RAM must
+   have the game's driver: 'size' bytes 'data' (which must last) at 'address', or with no 'data' what --sound-timing
+   says. When it does not, 'missing' ends the run (it does not return): MAME's Z80 never runs in its place */
+void ns_decompiled_only(unsigned address, const uint8_t *data, size_t size, void (*missing)(void));
+
+/* For a host that follows who wrote the shared RAM: 'written' is called after each write of MAME's Z80 (its offset
+   there), and 'hashed' gives the 4 KB that ns_state_hash takes in place of the RAM. Either may be NULL */
+void ns_watch_ram(void (*written)(unsigned offset), const uint8_t *(*hashed)(void));
+
 /* The sound state's hash without the Z80's registers and the shared RAM's FIRST-LAST (its stack), which the
    decompiled program keeps in its variables */
 void ns_state_skip(unsigned first, unsigned last);

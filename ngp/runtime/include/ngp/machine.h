@@ -98,9 +98,17 @@ typedef struct ngp_hooks
 	void (*nmi)(int asserted);                           /* the TMP95C061's NMI line (the power button) */
 	void (*data_read)(uint32_t address);                 /* (optional) a byte of the cartridge or the BIOS read */
 	/* (optional) with no dump in the slot or no BIOS dump (cartridge or bios NULL): the place of the byte at
-	   'address' (200000-3FFFFF, FF0000-FFFFFF) in the game's assets, or NULL where they have none (it reads 0,
-	   counted in data_missing). The save area and the flash's IDs stay the board's */
+	   'address' (200000 on, the second chip's after 3FFFFF, and FF0000-FFFFFF) in the game's assets, or NULL where
+	   they have none. It is only asked for what the cartridge and the BIOS have: past the cartridge's end it is 0,
+	   as with the dump. The save area and the flash's IDs stay the board's */
 	const uint8_t *(*data_at)(uint32_t address);
+	/* (optional) the program read, at this address of the bus, a byte the cartridge or the BIOS has and data_at does
+	   not (counted in data_missing): it is not the original's byte, so the host ends the run and this does not
+	   return. With none, or if it does, the byte is 0 */
+	void (*missing)(uint32_t address);
+	/* (optional) what is running, for the list of the reads that find nothing (ngp/no_data.h): the address of the
+	   instruction or of the function, or 0 */
+	uint32_t (*running)(void);
 } ngp_hooks;
 
 /* A flash chip, as MAME's ngp_state keeps it, with what reads give at its 16 bytes of IDs */
@@ -148,8 +156,8 @@ typedef struct ngp_machine
 
 	uint64_t flash_writes;           /* statistics: writes to the cartridge's space */
 	uint64_t flash_lost;             /* programs and erases MAME would have done outside the save area */
-	uint64_t data_missing;           /* reads of the cartridge's or the BIOS's space where the assets have no byte */
-	uint32_t first_missing;          /* the first of them */
+	uint64_t data_missing;           /* reads of a byte the cartridge or the BIOS has and the assets do not, */
+	uint32_t first_missing;          /* and the first one's address, the bus's */
 	uint64_t ram_outside;            /* the C's accesses at an address outside its RAM (ngp/ram.h), */
 	uint32_t first_ram_outside;      /* and the first one's address */
 

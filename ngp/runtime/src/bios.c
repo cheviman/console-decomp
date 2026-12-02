@@ -192,20 +192,16 @@ void ngp_bios_boot(const ngp_boot *boot, uint32_t entry, void (*write)(uint32_t 
 		}
 	}
 
-	/* 008380-0083FF: 8 times the same 16 bytes */
+	/* 008380-0083FF: 8 times the same 16 bytes, a table of the BIOS's that the host gives */
 	{
-		static const uint8_t mono_palette[16] = {
-			0xFF, 0x0F, 0xDD, 0x0D, 0xBB, 0x0B, 0x99, 0x09,
-			0x77, 0x07, 0x44, 0x04, 0x33, 0x03, 0x00, 0x00
-		};
 		uint32_t palette;
 		uint32_t index;
 
 		for (palette = 0; palette < 8; palette++)
 		{
-			for (index = 0; index < 16; index++)
+			for (index = 0; index < NGP_BIOS_MONO_PALETTE_SIZE; index++)
 			{
-				write(0x008380 + palette * 16 + index, mono_palette[index]);
+				write(0x008380 + palette * 16 + index, boot->mono_palette[index]);
 			}
 		}
 	}

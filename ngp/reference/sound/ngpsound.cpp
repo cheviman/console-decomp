@@ -220,6 +220,14 @@ uint64_t z80_time(uint64_t board) { return (board + kZ80Period - 1) / kZ80Period
 const ns_decompiled *g_decompiled = nullptr;            // the decompiled program, while it runs the driver
 const ns_decompiled *g_decompiled_wanted = nullptr;
 const ns_host *g_host = nullptr;
+// ns_decompiled_only: the driver's bytes that every start of the Z80 must find in the RAM, and what ends the run
+void (*g_driver_missing)() = nullptr;
+unsigned g_driver_address = 0;
+const uint8_t *g_driver_data = nullptr;
+size_t g_driver_size = 0;
+// ns_watch_ram
+void (*g_ram_written)(unsigned offset) = nullptr;
+const uint8_t *(*g_ram_hashed)() = nullptr;
 unsigned g_skip_first = 1, g_skip_last = 0;     // ns_state_skip: the shared RAM's stack, out of the state hash
 
 void decompiled_psg_write(uint64_t, unsigned offset, uint8_t data);
@@ -585,6 +593,8 @@ extern "C" void ns_attach(uint64_t time, uint8_t *shared_ram, const ns_host *hos
 		if (address < 0x1000)
 		{
 			shared_ram[address] = data;
+			if (g_ram_written)
+				g_ram_written(address);
 			return;
 		}
 		if (address >= 0x4000 && address <= 0x4001)
@@ -676,9 +686,12 @@ extern "C" void ns_run_until(uint64_t time)
 	run_to(time);
 }
 
-// The game's driver in the shared RAM (the timing table's signature): the model and the decompiled program are its
+// The game's driver in the shared RAM (ns_decompiled_only's bytes, or the timing table's signature): the model and
+// the decompiled program are its
 bool driver_present()
 {
+	if (g_driver_data)
+		return std::memcmp(g_shared_ram + g_driver_address, g_driver_data, g_driver_size) == 0;
 	if (g_model.driver.empty() || !g_shared_ram)
 		return false;
 	return std::memcmp(g_shared_ram, g_model.driver.data(), g_model.driver.size()) == 0;
@@ -690,6 +703,12 @@ extern "C" void ns_z80_start(uint64_t time)
 	// says, or the code the RAM holds on MAME's core, freely)
 	run_to(time);
 	const bool driver = driver_present();
+	if (g_driver_missing && !driver)
+	{
+		g_driver_missing();
+		std::fputs("the Z80 starts with another driver, and the host did not end the run\n", stderr);
+		std::_Exit(3);
+	}
 	g_model.on = g_model.wanted && driver && !g_decompiled_wanted;
 	const bool decompiled = g_decompiled_wanted && driver;
 	if (decompiled && !g_decompiled)
@@ -840,18 +859,19 @@ extern "C" uint64_t ns_frame_samples_hash(void)
 extern "C" uint64_t ns_state_hash(void)
 {
 	uint64_t hash = 0xcbf29ce484222325ull;
+	const uint8_t *ram = g_ram_hashed ? g_ram_hashed() : g_shared_ram;
 	// the Z80's registers (but with ns_state_skip: the decompiled program keeps them in its variables)
 	if (g_skip_first > g_skip_last)
 	{
 		uint16_t registers[8];
 		g_z80->registers(registers);
 		hash = hash_bytes(registers, sizeof(registers), hash);
-		hash = hash_bytes(g_shared_ram, 0x1000, hash);
+		hash = hash_bytes(ram, 0x1000, hash);
 		return hash;
 	}
 	// the 4 KB shared RAM, but its stack
-	hash = hash_bytes(g_shared_ram, g_skip_first, hash);
-	hash = hash_bytes(g_shared_ram + g_skip_last + 1, 0x1000 - (g_skip_last + 1), hash);
+	hash = hash_bytes(ram, g_skip_first, hash);
+	hash = hash_bytes(ram + g_skip_last + 1, 0x1000 - (g_skip_last + 1), hash);
 	return hash;
 }
 
@@ -881,6 +901,20 @@ extern "C" void ns_state_skip(unsigned first, unsigned last)
 {
 	g_skip_first = first;
 	g_skip_last = last;
+}
+
+extern "C" void ns_decompiled_only(unsigned address, const uint8_t *data, size_t size, void (*missing)(void))
+{
+	g_driver_address = address;
+	g_driver_data = data;
+	g_driver_size = size;
+	g_driver_missing = missing;
+}
+
+extern "C" void ns_watch_ram(void (*written)(unsigned offset), const uint8_t *(*hashed)(void))
+{
+	g_ram_written = written;
+	g_ram_hashed = hashed;
 }
 
 extern "C" void ns_use_decompiled(const ns_decompiled *program)

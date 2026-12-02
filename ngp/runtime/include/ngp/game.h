@@ -110,9 +110,13 @@ extern const size_t game_table_count;
 #define TABLE32(table, offset) data32(table##_ADDRESS + (uint32_t)(offset))
 
 /* Loads the game's data from FOLDER (its assets: FOLDER/pieces, ngp/data_assets.h) and sets every table of the
-   registry, and has the board serve the cartridge's and the BIOS's spaces from them (ngp_hooks.data_at), with
+   registry, and has the board serve the cartridge's and the BIOS's spaces from them (ngp_game_board_data), with
    no dump plugged in: NULL, or what failed */
 const char *ngp_game_load_data(const char *folder);
+
+/* The board's hooks for that (a host that clears them calls it again): data_at, 'missing', which ends the run by the
+   host's fault, and 'running' (the function that started last, when the C was written with --trace-functions) */
+void ngp_game_board_data(void);
 
 #define AS8(x)          (*(uint8_t *)(void *)&(x))
 #define AS16(x)         (*(uint16_t *)(void *)&(x))

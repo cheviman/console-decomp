@@ -6,7 +6,7 @@ Description: the TLCS-900/H's instructions lifted to the decompiler's IR (arcade
              does to the registers, the flags and the memory, as MAME's core does it
 Version:     0.1.0
 Created:     29-11-2026
-Modified:    29-11-2026
+Modified:    01-12-2026
 Author:      Sebastian Toyos
 
 An instruction (tlcs900/disassembler.py's, with its operands decoded) becomes IR statements, statement for
@@ -98,6 +98,35 @@ class Lifter:
 		self.count = 0
 		self.prefix = "t"                  # the temporaries' names: prefix and number (unique in a function)
 		self.repeat = None                 # a block instruction's condition to run again (LDIR...): None when it does not
+		# the data labels the listing names in the instruction's operands (label_operands): None when none is given,
+		# and then no constant is marked
+		self.instruction = None
+		self.named = None
+		self.unmatched = None
+
+	def label_operands(self, instruction, named, unmatched):
+		"""The instruction to lift names data labels in its operands: 'named' is {its operand's position:
+		(label, the label's address, offset)}, from the listing by the instruction's address. The operand's
+		constant is marked (ir.Mark) where its value is that address plus the offset (the whole of it at 32 bits,
+		its low word at 16); one that is not goes to 'unmatched' (a list), unmarked."""
+		self.instruction, self.named, self.unmatched = instruction, named or None, unmatched
+
+	def constant(self, operand, value, bits):
+		"""ir.const(value, bits) of 'operand' (an immediate's value, an absolute address), marked where the
+		listing names a data label in it: matched by the instruction and the operand's position, never by the
+		value, which only has to agree."""
+		if not self.named:
+			return ir.const(value, bits)
+		position = next((number for number, other in enumerate(self.instruction.operands) if other is operand), None)
+		if position not in self.named:
+			return ir.const(value, bits)
+		label, address, offset = self.named[position]
+		target = (address + offset) & ir.MASKS[32]
+		part = "whole" if bits == 32 and value == target else "low" if bits == 16 and value == target & 0xFFFF else None
+		if part is None:
+			self.unmatched.append((self.instruction.address, position, label, offset, value, bits))
+			return ir.const(value, bits)
+		return ir.marked(value, bits, ir.Mark(label, address, offset, part, self.instruction.address))
 
 	def emit(self, statement):
 		self.statements.append(statement)
@@ -140,9 +169,9 @@ class Lifter:
 		the pair is always None: kept for the callers' shape)."""
 		form = operand.form
 		if form == "absolute":
-			return ir.const(operand.value, 32), None
+			return self.constant(operand, operand.value, 32), None
 		if form == "pc_disp":
-			return ir.const(operand.value, 32), None
+			return self.constant(operand, operand.value, 32), None
 		base = self.read_register(operand.reg)
 		if form == "register":
 			return base, None
@@ -181,7 +210,7 @@ class Lifter:
 
 
 def bit(value, number):
-	return op("trunc", op("shr", value, ir.const(number, value.bits), bits=value.bits), bits=1)
+	return op("trunc", op("shr", value, ir.const(number, value.bits), bits=value.bits) if number else value, bits=1)
 
 
 def is_zero(value):
@@ -400,7 +429,7 @@ class Access:
 			value = self.lifter.read_register(operand.reg or operand.text)
 			return value if value.bits == self.bits else op("trunc", value, bits=self.bits)
 		if operand.mode == "immediate":
-			return ir.const(operand.value, self.bits)
+			return self.lifter.constant(operand, operand.value, self.bits)
 		if operand.mode == "memory":
 			return self.lifter.load(self.address, self.bits)
 		raise Unsupported(f"read of {operand.mode} {operand.text}")

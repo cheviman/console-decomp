@@ -146,6 +146,19 @@ static void check_reads(void)
 	CHECK(stops(32, 6, 0x300108u), "TABLE32 that ends in one");
 	CHECK(stops(32, 10, 0x30010Au), "TABLE32 that starts in one");
 	CHECK(stops(32, 0xFFFCu, 0x3100FCu), "TABLE32 far past the table");
+	/* the cartridge here has 2 MB: past it, the address is 0 and does not stop, over the bus too. Inside it, what no
+	   piece has stops over the bus as well */
+	CHECK(DATA8(0x8E196Eu) == 0 && DATA32(0x9FFFF0u) == 0, "DATA past the cartridge is 0");
+	CHECK(ngp_read8(0x8E196Eu) == 0 && ngp_board.data_missing == 0, "a read over the bus past the cartridge is 0");
+	CHECK(ngp_read8(0x300100u) == 0x04, "a read over the bus of a piece");
+	stopped_at = 0;
+	if (!setjmp(stopped))
+	{
+		ngp_read8(0x300108u);
+		CHECK(0, "a read over the bus where no piece has a byte went on");
+	}
+	CHECK(stopped_at == 0x300108u && ngp_board.data_missing == 1 && ngp_board.first_missing == 0x300108u,
+		"a read over the bus where no piece has a byte stops, at its address");
 }
 
 int main(int argc, char **argv)

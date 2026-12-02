@@ -54,6 +54,8 @@ void decompiled_pass_time(int cycles)
 	ngp_tmp95c061_dma(&g_runtime_cpu, (sr_rest >> 12) & 7);
 }
 
+void decompiled_sound_only();
+
 // The console goes off (ngp_power_off): the run ends in the frame that was running, whose end never comes
 void decompiled_power_off()
 {
@@ -93,8 +95,9 @@ void decompiled_power_off()
 		throw std::runtime_error(std::string("--run-decompiled: the game's data in ") + g_dc_assets + ": " + problem);
 	if (const char *problem = ngp_ram_guard())
 		throw std::runtime_error(std::string("--run-decompiled: ") + problem);
-	ngp_board.cartridge = nullptr;
-	ngp_board.cartridge_size = 0;
+	if (g_dc_sound)
+		decompiled_sound_only();
+	ngp_board.cartridge = nullptr;      // (its size stays: past it, the cartridge's space is 0)
 	ngp_board.bios = nullptr;
 	ngp_game.chip = &g_runtime_cpu;
 	ngp_game.step = ngp_console_step;
@@ -152,6 +155,29 @@ void decompiled_sound_attach(uint64_t time, const ns_decompiled_host *host)
 	g_dc_sound_host = { host->psg_write, host->comm_read, host->comm_write, host->int5, host->trace,
 		decompiled_sound_fault };
 	ngp_sound_attach(time, &g_dc_sound_host);
+}
+
+// From the hand-over on, a start of the Z80 must find the game's driver, or the run stops: MAME's Z80 never runs in
+// place of the decompiled program. The driver is known by --sound-driver's piece of the assets, which the driver
+// only reads, or with none by --sound-timing's first bytes (its code, which the assets may not have)
+void decompiled_driver_missing()
+{
+	decompiled_sound_fault("the Z80 starts with a driver that is not the game's", 0x7000u + g_sound_driver_address);
+}
+
+void decompiled_sound_only()
+{
+	size_t size = 0;
+	const uint8_t *data = nullptr;
+	if (!g_sound_driver.empty())
+	{
+		data = ngp_assets_piece(g_sound_driver.c_str(), nullptr, &size);
+		if (!data || g_sound_driver_address + size > 0x1000
+			|| std::all_of(data, data + size, [](uint8_t value) { return value == 0; }))
+			throw std::runtime_error("--sound-driver: " + g_sound_driver + " is no piece of the assets, has nothing but "
+				"zeros, or does not end inside the Z80's RAM");
+	}
+	ns_decompiled_only(g_sound_driver_address, data, size, decompiled_driver_missing);
 }
 
 void decompiled_sound_use()

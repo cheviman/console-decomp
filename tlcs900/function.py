@@ -6,7 +6,7 @@ Description: the TLCS-900/H program's functions (tlcs900/analysis.py) as control
              the decompiler's passes (arcade-decomp's decompiler/)
 Version:     0.1.0
 Created:     29-11-2026
-Modified:    29-11-2026
+Modified:    01-12-2026
 Author:      Sebastian Toyos
 
 Every instruction lifted to IR: the data instructions by tlcs900/lift.py, the control here, as arcade-decomp's
@@ -215,8 +215,15 @@ class Builder:
 
 	def __init__(self, program, banks, waits=(), slots=None, redirects=None, system_calls=None, object_ends=(),
 	             system_call_code=(), pushed_returns=None, code_copies=(), copied_handlers=None,
-	             host_functions=None, stops=()):
+	             host_functions=None, stops=(), operand_labels=None):
 		self.program = program
+		# {an instruction's address: {its operand's position: (label, the label's address, offset)}}: the data labels
+		# the listing names in the instructions' operands, whose constants the lift marks (ir.Mark: the data's
+		# addresses by name). None (the default, and every program without a listing) marks none
+		self.operand_labels = operand_labels
+		# the named operands whose value is not their label's address plus its offset (lift.Lifter.constant): left
+		# unmarked, (instruction, position, label, offset, value, bits) each
+		self.unmatched = []
 		# {a function's address: the effect it is}: what the host does in its place (its code is not lifted)
 		self.host_functions = dict(host_functions or {})
 		# where code starts that the program leaves out, reached by a jump or run into in code it keeps
@@ -364,6 +371,8 @@ class Builder:
 		bank = self.banks.get(address, 0)
 		lifter = lift.Lifter(bank)
 		lifter.count = len(block.statements)
+		if self.operand_labels and address in self.operand_labels:
+			lifter.label_operands(instruction, self.operand_labels[address], self.unmatched)
 		if address in self.vector_pushes:
 			return
 		if address in self.pushed_returns:

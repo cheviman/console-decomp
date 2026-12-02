@@ -115,6 +115,30 @@ static const uint8_t *assets_at(uint32_t address)
 	return ngp_assets_data_at(address & 0xFFFFFFu);
 }
 
+/* The program reads a byte the assets do not have: the run ends, with the function that started last in what is
+   said (when the C was written with --trace-functions) */
+static void no_piece(const char *how, uint32_t address)
+{
+	static char what[128];
+
+	if (ngp_last_function)
+		snprintf(what, sizeof(what), "a read %swhere the game's assets have no byte, after the function at %06X started",
+			how, (unsigned)ngp_last_function);
+	else
+		snprintf(what, sizeof(what), "a read %swhere the game's assets have no byte (no function traced)", how);
+	ngp_game.fault(what, address);
+}
+
+static void missing_read(uint32_t address)
+{
+	no_piece("over the bus ", address);
+}
+
+static uint32_t running(void)
+{
+	return ngp_last_function;
+}
+
 const uint8_t *data_at(uint32_t address)
 {
 	const uint8_t *found;
@@ -128,7 +152,7 @@ const uint8_t *data_at(uint32_t address)
 		found = ngp_assets_data_at(address);
 	if (found)
 		return found;
-	ngp_game.fault("a read of data where the game's assets have none", address);
+	no_piece("", address);
 	return &no_data;
 }
 
@@ -195,8 +219,15 @@ const char *ngp_game_load_data(const char *folder)
 		problem = load_tables();
 	if (problem)
 		return problem;
-	ngp_board.hooks.data_at = assets_at;
+	ngp_game_board_data();
 	return NULL;
+}
+
+void ngp_game_board_data(void)
+{
+	ngp_board.hooks.data_at = assets_at;
+	ngp_board.hooks.missing = missing_read;
+	ngp_board.hooks.running = running;
 }
 
 /* tlcs900_check_irqs, as long as one is pending: 1 when one was taken */

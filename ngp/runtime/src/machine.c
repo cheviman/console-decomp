@@ -18,6 +18,7 @@
  *    io_w, its real-time clock, its flash cartridge, and its NVRAM.
  */
 #include "ngp/machine.h"
+#include "ngp/no_data.h"
 #include "ngp/script.h"
 
 #include <string.h>
@@ -55,22 +56,47 @@ static const uint8_t *stored_place(uint32_t offset)
 
 	if (offset >= base && offset - base < NGP_SAVE_SIZE)
 		return &ngp_board.save[offset - base];
+	if (offset >= ngp_board.cartridge_size)
+		return &no_byte;
 	if (ngp_board.cartridge)
-		return offset < ngp_board.cartridge_size ? &ngp_board.cartridge[offset] : &no_byte;
+		return &ngp_board.cartridge[offset];
 	/* (no dump in the slot: the game's assets, through the host) */
 	return ngp_board.hooks.data_at ? ngp_board.hooks.data_at(0x200000u + offset) : NULL;
 }
 
+/* The same as a value, 0 where the assets have none. It is not a read of the program's: nothing is counted */
 static uint8_t stored_byte(uint32_t offset)
 {
 	const uint8_t *place = stored_place(offset);
 
-	if (place)
-		return *place;
-	ngp_board.data_missing++;
-	if (ngp_board.data_missing == 1)
-		ngp_board.first_missing = 0x200000u + offset;
+	return place ? *place : 0;
+}
+
+/* A read of the program's that finds nothing, at an address of the bus: 0 */
+static uint8_t no_data(uint32_t address, ngp_no_data_kind kind)
+{
+	ngp_no_data_read(address, kind, ngp_board.hooks.running ? ngp_board.hooks.running() : 0);
+	if (kind == NGP_NO_PIECE)
+	{
+		if (!ngp_board.data_missing++)
+			ngp_board.first_missing = address;
+		if (ngp_board.hooks.missing)
+			ngp_board.hooks.missing(address);
+	}
 	return 0;
+}
+
+/* A read of the program's in the cartridge's space, at 'address' of the bus and 'offset' of the space */
+static uint8_t cartridge_read(uint32_t address, uint32_t offset)
+{
+	const uint8_t *place;
+
+	if (ngp_board.hooks.data_read)
+		ngp_board.hooks.data_read(address);
+	place = ngp_cartridge_place(offset);
+	if (!place)
+		return no_data(address, NGP_NO_PIECE);
+	return place == &no_byte ? no_data(address, NGP_PAST_CARTRIDGE) : *place;
 }
 
 /* Converts a number to BCD for the real-time clock's I/O bytes */
@@ -469,17 +495,9 @@ uint8_t ngp_read8(uint32_t address)
 		return 0;
 	}
 	if (address >= 0x200000 && address < 0x400000)
-	{
-		if (ngp_board.hooks.data_read)
-			ngp_board.hooks.data_read(address);
-		return ngp_cartridge_byte(address - 0x200000);
-	}
+		return cartridge_read(address, address - 0x200000);
 	if (address >= 0x800000 && address < 0xA00000)
-	{
-		if (ngp_board.hooks.data_read)
-			ngp_board.hooks.data_read(address);
-		return ngp_cartridge_byte(address - 0x800000 + 0x200000);
-	}
+		return cartridge_read(address, address - 0x800000 + 0x200000);
 	if (address >= 0xFF0000)
 	{
 		const uint8_t *place;
@@ -493,12 +511,9 @@ uint8_t ngp_read8(uint32_t address)
 			return 0;
 		if ((place = ngp_board.hooks.data_at(address)) != NULL)
 			return *place;
-		ngp_board.data_missing++;
-		if (ngp_board.data_missing == 1)
-			ngp_board.first_missing = address;
-		return 0;
+		return no_data(address, NGP_NO_PIECE);
 	}
-	return 0;
+	return no_data(address, NGP_NOTHING_THERE);
 }
 
 /* A byte write to the TMP95C061's bus, as MAME's memory map gives it */

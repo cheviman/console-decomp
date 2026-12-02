@@ -63,6 +63,11 @@ typedef struct ngp_boot_run
 	                                    matters) */
 } ngp_boot_run;
 
+/* Where the BIOS has the palette that its boot puts in 008380-0083FF, and its bytes: they are the BIOS's, so the
+   host takes them from its user's dump or from the assets made from it */
+#define NGP_BIOS_MONO_PALETTE      0xFF50B5u
+#define NGP_BIOS_MONO_PALETTE_SIZE 16u
+
 /* What the boot takes from the host */
 typedef struct ngp_boot
 {
@@ -74,6 +79,7 @@ typedef struct ngp_boot
 	uint8_t date[7];                 /* without 'restart': the bytes the BIOS writes at 091-097 for the date the
 	                                    user set (BCD year % 100, month, day, hour, minute, second, then 097:
 	                                    99 01 01 00 00 00 35 for 1999-01-01 00:00:00) */
+	const uint8_t *mono_palette;     /* the NGP_BIOS_MONO_PALETTE_SIZE bytes at NGP_BIOS_MONO_PALETTE */
 	ngp_boot_run run;                /* what ngp_bios_leave puts in the chips (ngp_bios_boot does not read it) */
 } ngp_boot;
 

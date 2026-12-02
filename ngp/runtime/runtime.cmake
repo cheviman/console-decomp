@@ -13,7 +13,7 @@
 set(NGP_RUNTIME ${CMAKE_CURRENT_LIST_DIR})
 
 add_library(ngp_runtime STATIC ${NGP_RUNTIME}/src/script.c ${NGP_RUNTIME}/src/k2ge.c ${NGP_RUNTIME}/src/t6w28.c
-	${NGP_RUNTIME}/src/machine.c ${NGP_RUNTIME}/src/ram.c ${NGP_RUNTIME}/src/copies.c
+	${NGP_RUNTIME}/src/machine.c ${NGP_RUNTIME}/src/ram.c ${NGP_RUNTIME}/src/copies.c ${NGP_RUNTIME}/src/z80_code.c ${NGP_RUNTIME}/src/no_data.c
 	${NGP_RUNTIME}/src/tmp95c061.c ${NGP_RUNTIME}/src/mix.c
 	${NGP_RUNTIME}/src/bios.c ${NGP_RUNTIME}/src/handover_values.c
 	${NGP_RUNTIME}/src/tlcs900.c ${NGP_RUNTIME}/src/frames.c ${NGP_RUNTIME}/src/program.c ${NGP_RUNTIME}/src/console.c)
