@@ -3,9 +3,9 @@
 """
 Name:        recompiled.py
 Description: what a function left recompiled reads, writes and takes, as the decompiled C that calls it sees it
-Version:     0.4.1
+Version:     0.4.2
 Created:     27-10-2026
-Modified:    30-11-2026
+Modified:    08-12-2026
 Author:      Sebastian Toyos
 
 The decompiled C calls the functions that stay recompiled (the x87's, the ones that call through a
@@ -134,7 +134,9 @@ class State:
     slots holding a register as the caller left it {(base, offset): register}; the bytes pushed since the
     last call, without the registers saved and with them (what a call through a pointer may drop:
     MODES); the constants pushed and the one EAX holds ({slot or "eax": value}: what _chkstk and
-    __SEH_prolog are handed)."""
+    __SEH_prolog are handed). A slot EBP was pushed to while it held the frame has that frame among the
+    constants, for the pop that gives it back: a function that aligns its stack ("and esp, -8") keeps its
+    frame so while it uses EBP for something else, and ends in "pop ebp; mov esp, ebp"."""
     __slots__ = ("esp", "frame", "status", "saved", "pushed", "pushed_all", "constants")
 
     def __init__(self, esp, frame, status, saved, pushed, pushed_all, constants):
@@ -676,6 +678,8 @@ class Scan:
         state.forget(base, offset, offset + size)
         if operand.kind == "imm":
             state.constants[state.esp] = operand.imm
+        elif operand.kind == "reg" and operand.reg == "ebp" and state.frame is not None:
+            state.constants[state.esp] = state.frame
         if state.pushed_all is not None:
             state.pushed_all += size
         if operand.kind == "reg" and operand.bits == 32 and operand.reg in PARTS_OF:
@@ -694,6 +698,7 @@ class Scan:
             raise uneven("a pop where ESP is not known")
         operand = instruction.operands[0]
         held = state.saved.get(state.esp)
+        kept = state.constants.get(state.esp)
         if operand.kind == "reg" and operand.bits == 32 and operand.reg in PARTS_OF:
             register = PARTS_OF[operand.reg][0]
             if held is not None and held not in (register, PUSHED):
@@ -701,7 +706,7 @@ class Scan:
             for part in range(3):
                 state.status[register * 3 + part] = restored(held, register)
             if register == EBP:
-                state.frame = None
+                state.frame = kept if isinstance(kept, tuple) else None
         elif operand.kind == "mem":
             if held not in (None, PUSHED):
                 self.read_whole(state, held)
