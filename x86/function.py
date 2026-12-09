@@ -3,9 +3,9 @@
 """
 Name:        function.py
 Description: the game's x86 functions as control-flow graphs of IR blocks
-Version:     0.3.0
+Version:     0.4.0
 Created:     26-10-2026
-Modified:    30-10-2026
+Modified:    08-12-2026
 Author:      Sebastian Toyos
 
 Takes the functions disassembler.py decodes and lifts every instruction to IR (lift.py for data, here
@@ -20,12 +20,15 @@ instruction, which takes nothing from it and leaves nothing on it or one float, 
 leave nothing either (but for _ftol2, lifted as the conversion it is) or hand back a float where the
 stack is empty, has its floating-point code lifted; the float a function hands back is its st(0) where
 it returns, FLOAT0 (decompile.py). The compare idiom "fcom; fnstsw ax; test ah, mask; j(n)e/j(n)p"
-becomes a branch on the compare's outcome.
+becomes a branch on the compare's outcome. Where the compiler joined the ends of two compares (a "fnstsw"
+or a "jp" that more than one block reaches), each of those blocks does the shared instruction itself, with
+what its own compare left (joins_of, go). A "test ah, mask" whose compare is in another block reads AH, and
+the "jp" after it the parity of AH's bits under the mask.
 
 A call through a pointer is a call of the code at the address its operand holds, where what it drops is
 certain (recompiled.py, Summaries.icalls). What is not translated yet raises lift.Unsupported: an SSE
 instruction, an x87 one past those, a call through a pointer whose drop is a guess, a jump through a
-pointer, a branch on PF other than a compare's.
+pointer, a branch on PF other than after a "test ah, mask".
 """
 from decompiler.function import Block, Function
 from v60 import ir
@@ -33,7 +36,7 @@ from v60 import ir
 from . import disassembler as dis
 from . import lift
 from . import x87
-from .profile import ESP
+from .profile import ECX, ESP
 
 CALL_FRAME = "x86_call_frame"
 TAIL_FRAME = "x86_tail_frame"
@@ -64,15 +67,43 @@ class Builder:
         return None
 
     def drops(self, entry):
-        """The bytes of arguments a function drops when it returns (its "ret N"); None for no function."""
+        """The bytes of arguments a function drops when it returns (its "ret N"); None for no function, and
+        where its returns do not say. Where they disagree, the ones its own flow reaches do: a filter of
+        structured exception handling sits among a function's code and returns to the dispatcher with a bare
+        "ret", and nothing of the function goes into it."""
         if entry not in self.program.functions:
             return None
         if entry not in self.dropped:
-            found = {instruction.operands[0].imm if instruction.operands else 0
-                     for instruction in self.program.function(entry).instructions.values()
-                     if instruction.flow == dis.FLOW_RETURN}
+            function = self.program.function(entry)
+            found = self.amounts(function.instructions.values())
+            if len(found) > 1:
+                reached = self.amounts(self.reached(function))
+                if len(reached) == 1:
+                    found = reached
             self.dropped[entry] = found.pop() if len(found) == 1 else (0 if not found else None)
         return self.dropped[entry]
+
+    def amounts(self, instructions):
+        """What each return among the instructions drops."""
+        return {instruction.operands[0].imm if instruction.operands else 0 for instruction in instructions
+                if instruction.flow == dis.FLOW_RETURN}
+
+    def reached(self, function):
+        """The instructions a function's flow reaches from its entry (a call is gone past); none of them where
+        a jump it reaches has no table to say where it goes."""
+        found, left = {}, [function.entry]
+        while left:
+            instruction = function.instructions.get(left.pop())
+            if instruction is None or instruction.address in found:
+                continue
+            found[instruction.address] = instruction
+            if instruction.flow == dis.FLOW_COMPUTED and instruction.table is None:
+                return []
+            if instruction.flow in (dis.FLOW_BRANCH, dis.FLOW_JUMP, dis.FLOW_COMPUTED):
+                left.extend(instruction.targets)
+            if instruction.flow in (dis.FLOW_NONE, dis.FLOW_CALL, dis.FLOW_BRANCH):
+                left.append(instruction.next)
+        return found.values()
 
     def leaders(self, function):
         found = {function.entry}
@@ -85,6 +116,45 @@ class Builder:
                 found.add(instruction.next)
         return found & set(function.instructions)
 
+    def joins_of(self, decoded, leaders):
+        """The leaders that start with a "fnstsw", or are a "jp" or "jnp", that every block before them can do
+        itself (go): {address: instruction}. They read what a compare left, which a block cannot be handed,
+        so each way in has to be a jump to it or running on from an instruction that does not branch."""
+        found = {address: decoded.instructions[address] for address in leaders
+                 if decoded.instructions[address].mnemonic in ("fnstsw", "jp", "jnp") and address != decoded.entry}
+        for other in decoded.instructions.values():
+            if other.flow in (dis.FLOW_BRANCH, dis.FLOW_COMPUTED):
+                for target in other.targets:
+                    found.pop(target, None)
+            if other.flow == dis.FLOW_BRANCH:
+                found.pop(other.next, None)
+        return found
+
+    def go(self, decoded, block, target):
+        """The end of a block that goes to 'target', by a jump or by running on into it: leave()'s, but for
+        one of joins_of's, whose instruction the block does here with what its own compare left."""
+        shared = self.joins.get(target)
+        if shared is None:
+            return self.leave(decoded, target)
+        if shared.mnemonic == "fnstsw":
+            lifter = lift.Lifter(prefix=f"t{block.addresses[-1]:X}_{target:X}_")
+            try:
+                x87.lift(lifter, shared, self.depth(shared), self.state)
+            except x87.Unsupported as problem:
+                raise lift.Unsupported(f"x87: {problem}")
+            for statement in lifter.statements:
+                statement.origin = target
+            block.statements.extend(lifter.statements)
+            return ir.Goto(target)
+        condition = x87.branch_condition(shared.mnemonic[1:], self.state)
+        if condition is None:
+            raise lift.Unsupported(f"condition {shared.mnemonic[1:]}")
+        if shared.targets[0] not in decoded.instructions:
+            raise lift.Unsupported(f"a branch out of the function, to {shared.targets[0]:08X}")
+        end = ir.Branch(condition, shared.targets[0], shared.next)
+        end.origin = target
+        return end
+
     def build(self, entry):
         decoded = self.program.function(entry)
         function = Function(entry, decoded.name)
@@ -92,6 +162,7 @@ class Builder:
         if function.drops is None:
             raise lift.Unsupported("returns that drop different amounts")
         leaders = self.leaders(decoded)
+        self.joins = self.joins_of(decoded, leaders)
         order = list(decoded.instructions)
         self.depths = None
         if any(x87.is_x87(instruction.mnemonic) or self.leaves_floats(decoded, instruction)
@@ -104,15 +175,18 @@ class Builder:
             instruction = decoded.instructions[address]
             if current is not None and address in leaders:
                 if current.end is None:
-                    current.end = ir.Goto(address)
+                    current.end = self.go(decoded, current, address)
                 current = None
+            if address in self.joins and self.joins[address].flow == dis.FLOW_BRANCH:
+                continue        # a "jp" or "jnp" that every block before it made its own end
             if current is None:
                 current = Block(address)
                 function.blocks[address] = current
                 self.state = x87.State()
             current.addresses.append(address)
             before = len(current.statements)
-            self.lift(decoded, current, instruction, position)
+            if address not in self.joins:      # (a "fnstsw" of joins_of's is done before it gets here)
+                self.lift(decoded, current, instruction, position)
             # where each statement comes from: symbols.txt names a local by the instruction that writes it
             for statement in current.statements[before:]:
                 statement.origin = address
@@ -123,7 +197,7 @@ class Builder:
                 if self.depths is not None and following not in decoded.instructions \
                         and self.x87.effect(following) != (0, 0):
                     raise lift.Unsupported(f"x87: runs on into {following:08X}, which takes or leaves its values")
-                current.end = self.leave(decoded, following)
+                current.end = self.go(decoded, current, following)
         # where SP stands at a tail call: the callee's arguments are the slots above it (arguments.py)
         for block in function.blocks.values():
             if isinstance(block.end, ir.TailCall):
@@ -145,6 +219,16 @@ class Builder:
         block.statements.append(ir.Call(address=address, return_address=instruction.next))
         if drops:
             block.statements.append(ir.SetReg(ESP, ir.op("add", (ir.Reg(ESP), ir.const(drops)), 32)))
+
+    def constant(self, block, register):
+        """The constant the block's last write of 'register' gave it; None where that was not one, a call
+        came after it or the block has not written it."""
+        for statement in reversed(block.statements):
+            if isinstance(statement, ir.Call):
+                return None
+            if isinstance(statement, ir.SetReg) and statement.index == register:
+                return statement.value.value if isinstance(statement.value, ir.Const) else None
+        return None
 
     def leaves_floats(self, decoded, instruction):
         """Whether an instruction calls or jumps to a function that takes values from the x87's stack or
@@ -174,7 +258,7 @@ class Builder:
     def lift(self, decoded, block, instruction, position):
         flow = instruction.flow
         if flow == dis.FLOW_NONE:
-            lifter = lift.Lifter(prefix=f"t{instruction.address:X}_")
+            lifter = lift.Lifter(prefix=f"t{instruction.address:X}_", ecx=self.constant(block, ECX))
             state = self.state
             try:
                 if x87.is_x87(instruction.mnemonic):
@@ -187,6 +271,7 @@ class Builder:
                     # what the instruction changed of what a compare left: the flags, AH
                     if any(isinstance(statement, ir.SetFlag) for statement in lifter.statements):
                         state.test = None
+                        state.parity = x87.tested_bits(lifter, instruction)
                     if any(isinstance(statement, ir.SetReg) and statement.index == 0
                            for statement in lifter.statements):
                         state.status = None
@@ -220,7 +305,7 @@ class Builder:
                 # (one that hands back a float hands it back for this function, from an empty stack)
                 if self.x87.effect(target) not in ((0, 0), (0, 1)) or self.depth(instruction) != 0:
                     raise lift.Unsupported(f"x87: a jump to {target:08X}, which takes or leaves its values")
-            block.end = self.leave(decoded, target)
+            block.end = self.go(decoded, block, target)
             return
         if flow == dis.FLOW_COMPUTED:
             if instruction.table is None:
@@ -240,7 +325,7 @@ class Builder:
                     lifter = lift.Lifter(prefix=f"t{instruction.address:X}_")
                     x87.lift_ftol(lifter, self.depth(instruction))
                     block.statements.extend(lifter.statements)
-                    self.state.status = self.state.test = None
+                    self.state.status = self.state.test = self.state.parity = None
                     return
                 name = self.program.functions[target][1] if target in self.program.functions else None
                 if name in x87.CRT_HELPERS:
@@ -248,7 +333,7 @@ class Builder:
                     lifter = lift.Lifter(prefix=f"t{instruction.address:X}_")
                     x87.lift_crt(lifter, name, self.x87.effect(target)[0], self.depth(instruction), instruction.next)
                     block.statements.extend(lifter.statements)
-                    self.state.status = self.state.test = None
+                    self.state.status = self.state.test = self.state.parity = None
                     return
                 effect = self.x87.effect(target)
                 if effect == (0, 1) and self.depth(instruction) != 0:
