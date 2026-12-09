@@ -27,6 +27,7 @@ import decimal
 import fractions
 import re
 import struct
+import threading
 
 from decompiler import cprint, emit, structure
 from decompiler.stack import MEMORY_SP
@@ -637,13 +638,22 @@ class X86Emitter(emit.Emitter):
         super().__init__(functions, signatures, names, (MEMORY_SP,), set(), memory_, always, self.table_word)
         self.tables = {}            # a jump table's address -> its entries, for the switches written on
                                     # their index (disassembler.Program.index_tables, set by decompile.py)
-        self.table = None           # the one of the switch being written (open_table)
+        self.open = threading.local()   # the table of the switch being written, of each thread (table)
         self.register_names = {MEMORY_SP: "g_esp"}
         self.layouts = layouts
         self.saved_locals = True
         self.flow = None
         self.recompiled = set()     # the functions called that stay recompiled (decompile.py)
         self.guest = None           # the game's memory by name (GuestNames, decompile.py)
+
+    @property
+    def table(self):
+        """The one of the switch being written (open_table), by the thread that writes it."""
+        return getattr(self.open, "table", None)
+
+    @table.setter
+    def table(self, value):
+        self.open.table = value
 
     def open_table(self, value):
         """Takes the table of the switch about to be written, whose value is 'value': a word read from a
