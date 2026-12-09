@@ -32,7 +32,7 @@ from decompiler import cprint, emit, structure
 from decompiler.stack import MEMORY_SP
 from v60 import ir
 
-from .profile import ARG0, ARGUMENTS, EAX, FLOAT0
+from .profile import ARG0, ARGUMENTS, EAX, FLOAT0, FRAME
 
 
 def float_literal(bits):
@@ -519,7 +519,7 @@ class X86Writer(emit.FunctionWriter):
             for block in self.function.blocks.values():
                 for statement in block.statements:
                     if isinstance(statement, ir.SetStack) and statement.offset == offset and any(
-                            isinstance(node, ir.Reg) and node.index == MEMORY_SP for node in ir.walk(statement.value)):
+                            isinstance(node, ir.Reg) and node.index in (MEMORY_SP, FRAME) for node in ir.walk(statement.value)):
                         return None
         return super().slot_hint(offset)
 

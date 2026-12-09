@@ -27,11 +27,13 @@ NAMES = {EAX: "eax", ECX: "ecx", EDX: "edx", EBX: "ebx", ESP: "esp", EBP: "ebp",
 ARG0 = 40           # the first argument on the stack; the n-th is ARG0 + n
 ARGUMENTS = 32      # as many as a function may take
 ARGS = tuple(range(ARG0, ARG0 + ARGUMENTS))
+FRAME = 34          # the base of a guest frame, the value g_esp has from the frame is made to where it is given back
 NAMES.update({ARG0 + n: f"arg{n}" for n in range(ARGUMENTS)})
+NAMES[FRAME] = "frame"
 FLOAT0 = ARG0 + ARGUMENTS
 FLOATS = tuple(range(FLOAT0, FLOAT0 + 8))
 NAMES.update({FLOAT0 + n: f"f{n}" for n in range(8)})
-KEPT = (EAX, ECX, EDX, EBX, EBP, ESI, EDI, 32, 33) + ARGS + FLOATS
+KEPT = (EAX, ECX, EDX, EBX, EBP, ESI, EDI, 32, 33, FRAME) + ARGS + FLOATS
 
 X86 = cpu.Profile(
     name="x86",
@@ -48,4 +50,7 @@ X86 = cpu.Profile(
     variable_names={**NAMES, 33: "left_caller"},
     invalid_jump="invalid_jump",
     float_registers=FLOATS,
+    frame_registers=(EBP,),
+    aligned_sp=True,
+    slot_values=True,
 )
