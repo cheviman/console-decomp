@@ -3,9 +3,9 @@
 """
 Name:        arguments.py
 Description: the arguments a function takes on the stack, passed in registers ARG0 up
-Version:     0.4.0
+Version:     0.4.1
 Created:     26-10-2026
-Modified:    29-11-2026
+Modified:    08-12-2026
 Author:      Sebastian Toyos
 
 The decompiler's passes take a function's inputs and results from its registers (the V60's code passes
@@ -138,6 +138,7 @@ def in_memory(function, counts, sites=None):
     sp = ir.Reg(MEMORY_SP, 32)
     sites = sites or {}
     taken = counts[function.entry]
+    function.laid_frame = 4 + 4 * taken if taken else 0  # a jump out of it runs there (emit.py, x86_jump)
     for block in function.blocks.values():
         statements = []
         for position, statement in enumerate(block.statements):

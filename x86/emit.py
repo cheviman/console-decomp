@@ -3,9 +3,9 @@
 """
 Name:        emit.py
 Description: writes the game's functions as C, through the decompiler's writer
-Version:     0.5.0
+Version:     0.5.1
 Created:     26-10-2026
-Modified:    30-11-2026
+Modified:    08-12-2026
 Author:      Sebastian Toyos
 
 The decompiler's FunctionWriter does the work (tools/core/decompiler/emit.py); this gives it the Xbox's
@@ -577,7 +577,7 @@ class X86Writer(emit.FunctionWriter):
             call = (f"x86_icall({self.exact(address)}, 0x{icalls[target]:08X}u, 0x{return_address:08X}u, "
                     f"{len(arguments)}{values})")
         elif tail and getattr(self.function, "memory_stack", False):
-            call = f"x86_jump({emitter.names[target]})"
+            call = f"x86_jump({emitter.names[target]}, 0x{getattr(self.function, 'laid_frame', 0):X}u)"
         else:
             call = f"x86_call({emitter.names[target]}, 0x{return_address or 0:08X}u, {len(arguments)}{values})"
         results = [value for value in by_pointer] + ([returned] if returned is not None else [])

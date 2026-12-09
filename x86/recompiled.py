@@ -3,7 +3,7 @@
 """
 Name:        recompiled.py
 Description: what a function left recompiled reads, writes and takes, as the decompiled C that calls it sees it
-Version:     0.4.2
+Version:     0.4.3
 Created:     27-10-2026
 Modified:    08-12-2026
 Author:      Sebastian Toyos
@@ -121,6 +121,7 @@ class Summary:
         self.arguments = arguments          # the words of arguments it reads from the stack itself
         self.drops = drops                  # the bytes of them it drops when it returns ("ret N")
         self.escapes = escapes              # takes the address of its arguments: its callers say how many
+        self.addressed = 0                  # the words up to the highest argument whose address it takes
         self.known = known
         self.why = why
 
@@ -434,6 +435,7 @@ class Scan:
         self.inputs = set()
         self.arguments = 0
         self.escapes = False
+        self.addressed = 0
         self.exits = []
         self.drops = set()
         self.icalls = {}
@@ -465,8 +467,10 @@ class Scan:
                     writes.add((register, part))
                 if value != NEW:
                     always.discard((register, part))
-        return Summary(self.inputs, writes, always, self.arguments, self.drops.pop() if self.drops else 0,
-                       self.escapes)
+        found = Summary(self.inputs, writes, always, self.arguments, self.drops.pop() if self.drops else 0,
+                        self.escapes)
+        found.addressed = self.addressed
+        return found
 
     # ---- the parts of registers ----
 
@@ -527,6 +531,7 @@ class Scan:
         if address_only:
             if base == 0 and offset >= 4:
                 self.escapes = True
+                self.addressed = max(self.addressed, (offset - 4) // 4 + 1)
             return
         if base == 0 and offset >= 4:
             self.arguments = max(self.arguments, (offset + size - 1 - 4) // 4 + 1)
