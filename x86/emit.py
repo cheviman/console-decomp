@@ -513,7 +513,81 @@ class X86Writer(emit.FunctionWriter):
         """C of the f32 field (a volatile float lvalue) an access through a parameter's structure reaches,
         or None."""
         found = self.struct_record(key)
-        return self.emitter.guest.float_field(found[0], found[1], found[2]) if found is not None else None
+        if found is not None:
+            return self.emitter.guest.float_field(found[0], found[1], found[2])
+        element = self.indexed_element(key, 32, as_float=True)
+        return element[0] if element is not None else None
+
+    @staticmethod
+    def small(node):
+        """Whether the value 'node' computes is never negative as an int32: a constant below 2^31, a byte or a
+        halfword widened with zeros, a mask."""
+        if isinstance(node, ir.Const):
+            return node.value < 0x80000000
+        if isinstance(node, ir.Load):
+            return node.bits < 32
+        if isinstance(node, ir.Op) and node.name == "zext":
+            return getattr(node.args[0], "bits", 32) < 32
+        if isinstance(node, ir.Op) and node.name == "and":
+            return any(isinstance(arg, ir.Const) and arg.value < 0x80000000 for arg in node.args)
+        return False
+
+    def indexed_element(self, key, bits, as_float=False):
+        """(C, signed) of an access "record + index * size [+ offset]" the typing noted (the emitter's
+        indexed_hits, typed_indexed: decompile.py) where the record's structure has an array whose elements
+        are 'size' bytes apart there: STRUCT_field(record)[index], a field of the index's record where they
+        are records in place; None for any other access."""
+        if not getattr(self.emitter, "typed_indexed", False):
+            return None
+        hit = getattr(self.emitter, "indexed_hits", {}).get(self.entry, {}).get(key)
+        guest = getattr(self.emitter, "guest", None)
+        if hit is None or guest is None or hit[0] not in guest.structs:
+            return None
+        struct, at, base, index, size = hit
+        def array(found):
+            return found is not None and found[4] is not None and guest.unit(found[3]) == size
+
+        found, before = guest.inside(struct, at), 0
+        after = guest.inside(struct, at + size)
+        if array(after) and not after[5] and not (array(found) and found[:3] == after[:3]):
+            # elements[i - 1]: the address one before the first, in no array or in the last element of the
+            # field before (PathRoute: nodes[i - 1] is 8 bytes on, in start[2])
+            found, before = after, 1
+        elif not array(found):
+            return None
+        struct, offset, name, kind, count, within = found
+        number, rest = divmod(within, size)
+        number -= before
+        record = self.printer.wrap(self.printer.any(base), cprint.ADD)
+        place = self.exact(index)
+        if number:
+            place = place if re.fullmatch(r"[\w.]+", place) else f"({place})"
+            place = f"{place} {'+' if number > 0 else '-'} {abs(number)}"
+        if number < 0 or not self.small(index):
+            # an array's accessor is a host pointer: an index the code counts down (-1 as 0xFFFFFFFF) has to
+            # stay a step back there, as the guest's 32-bit sum makes it
+            place = f"(int32_t){place}" if re.fullmatch(r"\w+", place) else f"(int32_t)({place})"
+        if guest.embeds(kind):
+            if as_float:
+                found = guest.float_field(kind, guest.embedded(struct, name, record, count, place), rest)
+                done = (found, True) if found is not None else None
+            else:
+                done = guest.field(kind, guest.embedded(struct, name, record, count, place), rest, bits)
+        elif rest:
+            done = None
+        elif as_float:
+            done = (f"{struct}_{name}({record})[{place}]", True) if kind == "f32" else None
+        elif kind in INTEGER_TYPES and INTEGER_TYPES[kind][0] == bits:
+            done = f"{struct}_{name}({record})[{place}]", INTEGER_TYPES[kind][1]
+        elif kind == "f32" and bits == 32:
+            done = f"{struct}_{name}_BITS({record})[{place}]", False    # the float's bits, as a mov reads them
+        elif kind == "char" and bits == 8:
+            done = f"MEM8({struct}_{name}_VA({record}) + {place})", False
+        else:
+            done = None
+        if done is not None:
+            self.emitter.indexed_printed.add((self.entry, key))
+        return done
 
     def local_hint(self, variables, root, items):
         """A name for a local from what it holds, as the core's (emit.FunctionWriter.local_hint) names an
@@ -700,6 +774,12 @@ class X86Writer(emit.FunctionWriter):
                 if len(hit) == 5 and not hit[3] and isinstance(hit[2], ir.Reg) and hit[0] in self.emitter.guest.structs:
                     for definition in variables.uses.get(id(hit[2]), ()):
                         self._through.setdefault(variables.webs.find(definition), set()).add(hit[0])
+            if getattr(self.emitter, "typed_indexed", False):
+                # (an array's element through the record's start reads through it too)
+                for hit in getattr(self.emitter, "indexed_hits", {}).get(self.entry, {}).values():
+                    if isinstance(hit[2], ir.Reg) and hit[0] in self.emitter.guest.structs:
+                        for definition in variables.uses.get(id(hit[2]), ()):
+                            self._through.setdefault(variables.webs.find(definition), set()).add(hit[0])
         struct = self.one_structure(self._through.get(root, set()))
         return self.typed_name(snake_case(struct)) if struct else None
 
@@ -737,6 +817,10 @@ class X86Writer(emit.FunctionWriter):
         if found is not None and bits in INTEGER_BITS:
             text, signed = self.emitter.guest.field(found[0], found[1], found[2], bits)
             return text, signed, True
+        if found is None and bits in INTEGER_BITS:
+            element = self.indexed_element(key, bits)
+            if element is not None:
+                return element[0], element[1], True
         return super().memory(address, bits, key)
 
     def slot_hint(self, offset):
@@ -933,6 +1017,9 @@ class X86Emitter(emit.Emitter):
                                     # from, through the typing's notes (X86Writer.local_hint); decompile.py
         self.typed_def_names = False    # a local named too by what its values point at (def_kinds: what the
                                         # typing leaves where each is made) or the variable it copies; decompile.py
+        self.typed_indexed = False      # "record + index * size" into an array field of a typed record as
+        self.indexed_hits = {}          # record->field[index] (indexed_element, the typing's indexed_hits);
+        self.indexed_printed = set()    # decompile.py; (entry, access) printed so
 
     @property
     def table(self):
