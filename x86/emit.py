@@ -33,7 +33,7 @@ from decompiler import cprint, emit, structure
 from decompiler.stack import MEMORY_SP
 from v60 import ir
 
-from .profile import ARG0, ARGUMENTS, EAX, FLOAT0
+from .profile import ARG0, ARGUMENTS, EAX, FLOAT0, FLOATS
 
 
 def float_literal(bits):
@@ -62,6 +62,15 @@ def float_literal(bits):
             # literals in the same expression as floats, the x87 as its doubles
             return sign + text + ("" if near == exact else "f")
     return None
+
+def snake_case(name):
+    """A structure's name as a local's: AIState -> ai_state, EntityAI -> entity_ai, vcPhysiqueManager ->
+    vc_physique_manager, XINPUT_STATE -> xinput_state."""
+    text = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
+    return re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", text).lower()
+
+
+HINT_STATS_LOCK = threading.Lock()      # (the functions are written on threads)
 
 REGISTER_GLOBALS = {0: "g_eax", 1: "g_ecx", 2: "g_edx", 3: "g_ebx", 5: "g_ebp", 6: "g_esi", 7: "g_edi"}
 
@@ -506,6 +515,160 @@ class X86Writer(emit.FunctionWriter):
         found = self.struct_record(key)
         return self.emitter.guest.float_field(found[0], found[1], found[2]) if found is not None else None
 
+    def local_hint(self, variables, root, items):
+        """A name for a local from what it holds, as the core's (emit.FunctionWriter.local_hint) names an
+        object or the field its values are read from, with the typing's notes the core does not see
+        (struct_hits: the typing's accesses through a pointer to a structure are taken out of the writer's
+        'fields' so that it declares no C pointers, decompile.py): a value read whole from a field of a
+        structure takes the field's name (gun_spec), else a pointer that fields are read through takes
+        the structure's (a WeaponSpec is weapon_spec), else what its calls pass it as (passed_name). Where
+        decompile.py has not turned typed_local_names on, the core's."""
+        if not getattr(self.emitter, "typed_local_names", False):
+            return super().local_hint(variables, root, items)
+        found, how = self.field_hint(variables, items), "field"
+        if found is None:
+            found, how = self.structure_hint(variables, root, items), "structure"
+        if found is None:
+            found, how = self.passed_name(variables, root, items), "passed"
+        stats = getattr(self.emitter, "hint_stats", None)
+        if stats is not None:
+            # (decompile.py --hint-stats: webs and their mentions, by what named them, or why nothing did)
+            mentions = len(items) + self.web_reads(variables).get(root, 0)
+            kind = how if found is not None else "unnamed: " + self.unnamed_kind(variables, items)
+            if (root[2] if root[0] == "def" else root[1]) in FLOATS:
+                kind = "x87 " + kind
+            with HINT_STATS_LOCK:
+                stats[kind, "webs"] += 1
+                stats[kind, "mentions"] += mentions
+        return found
+
+    def web_reads(self, variables):
+        """{web root: reads of its values}, for hint_stats."""
+        if not hasattr(self, "_web_reads"):
+            self._web_reads = {}
+            for definitions in variables.uses.values():
+                for root in {variables.webs.find(definition) for definition in definitions}:
+                    self._web_reads[root] = self._web_reads.get(root, 0) + 1
+        return self._web_reads
+
+    def unnamed_kind(self, variables, items):
+        """What a web no rule named holds, for hint_stats: the one kind its definitions are, or 'several'."""
+        kinds = set()
+        for item in items:
+            statement = variables.statement_of(item[1]) if item[0] == "def" else None
+            if item[0] != "def":
+                kinds.add("a register as the function starts")
+            elif isinstance(statement, (ir.Call, ir.TailCall)):
+                kinds.add("what a call hands back")
+            elif not isinstance(statement, ir.SetReg):
+                kinds.add("an effect")
+            else:
+                value = statement.value
+                while isinstance(value, ir.Op) and value.name in ("zext", "fits", "trunc", "sext", "f.from32", "f.from64"):
+                    value = value.args[0]
+                if isinstance(value, ir.Const):
+                    kinds.add("a constant")
+                elif isinstance(value, ir.Reg):
+                    reaching = variables.uses.get(id(value), ())
+                    kinds.add("a copy of the register as the function starts"
+                              if reaching and all(definition[0] == "entry" for definition in reaching)
+                              else "a copy of another value")
+                elif isinstance(value, ir.Load):
+                    hit = getattr(self.emitter, "struct_hits", {}).get(self.entry, {}).get(id(value))
+                    kinds.add("a read of a field the typing knows, but not whole" if hit is not None
+                              else "a read of memory the typing does not know")
+                else:
+                    kinds.add("a value the code works out")
+        return next(iter(kinds)) if len(kinds) == 1 else "several of those"
+
+    def typed_hit(self, key):
+        """The typing's note of an access by id, when it reaches a record from its start (the accesses
+        struct_record prints by field), else None."""
+        hit = getattr(self.emitter, "struct_hits", {}).get(self.entry, {}).get(key)
+        guest = getattr(self.emitter, "guest", None)
+        if hit is None or guest is None or len(hit) != 5 or hit[3] or hit[0] not in guest.structs:
+            return None
+        return hit
+
+    def field_hint(self, variables, items):
+        """The name of the field every value of a web is read whole from (a load of the field's width, taken
+        as a float where the x87 loads it), when they all are the same field of one structure and the field
+        is no array, no record in place; None otherwise."""
+        guest = self.emitter.guest
+        sources = set()
+        for item in items:
+            statement = variables.statement_of(item[1]) if item[0] == "def" else None
+            if not isinstance(statement, ir.SetReg):
+                return None
+            value = statement.value
+            while isinstance(value, ir.Op) and value.name in ("zext", "fits", "trunc", "sext", "f.from32", "f.from64"):
+                value = value.args[0]
+            hit = self.typed_hit(id(value)) if isinstance(value, ir.Load) else None
+            found = guest.inside(hit[0], hit[1]) if hit is not None else None
+            if found is None:
+                return None
+            _, offset, name, kind, count, within = found
+            width = TYPE_BYTES.get(kind)
+            if within or count is not None or width is None or width * 8 != value.bits:
+                return None
+            sources.add(name)
+        if len(sources) != 1:
+            return None
+        return self.typed_name(sources.pop())
+
+    def structure_hint(self, variables, root, items):
+        """The structure a web's values point at, as a name (EntitySpec: entity_spec), when every access
+        through them that the typing noted says the same, or the most derived of those that extend one
+        another; None when two structures are read through it, or when a value of the web is worked out
+        from the web itself (a pointer that walks its record, esi += 4, is no record: the walk keeps its own)."""
+        for item in items:
+            statement = variables.statement_of(item[1]) if item[0] == "def" else None
+            if isinstance(statement, ir.SetReg) and isinstance(statement.value, ir.Op) \
+                    and self.updates(variables, root, statement.value):
+                return None
+        if not hasattr(self, "_through"):
+            self._through = {}
+            for hit in getattr(self.emitter, "struct_hits", {}).get(self.entry, {}).values():
+                if len(hit) == 5 and not hit[3] and isinstance(hit[2], ir.Reg) and hit[0] in self.emitter.guest.structs:
+                    for definition in variables.uses.get(id(hit[2]), ()):
+                        self._through.setdefault(variables.webs.find(definition), set()).add(hit[0])
+        structs = self._through.get(root, set())
+        if len(structs) > 1:
+            # (a record read as the structure that extends it, and as the one it extends: the first)
+            derived = [one for one in structs
+                       if all(other == one or other in self.bases_of(one) for other in structs)]
+            structs = set(derived)
+        return self.typed_name(snake_case(next(iter(structs)))) if len(structs) == 1 else None
+
+    def updates(self, variables, root, value):
+        """Whether the arithmetic 'value' works a register out from the web 'root' itself (esi + 4 where esi is
+        of the web). A plain copy of the web into itself (edi = edi where two ways meet) is no work, and the
+        address a read goes through does not count: x = x->next is no move of the record."""
+        if isinstance(value, ir.Reg):
+            return any(variables.webs.find(definition) == root for definition in variables.uses.get(id(value), ()))
+        if isinstance(value, ir.Op):
+            return any(self.updates(variables, root, arg) for arg in value.args)
+        return False
+
+    def bases_of(self, struct):
+        """The structures 'struct' extends, nearest first."""
+        found, bases = [], self.emitter.guest.bases
+        while struct in bases and bases[struct] not in found:
+            struct = bases[struct]
+            found.append(struct)
+        return found
+
+    def typed_name(self, name):
+        """'name' for a local, unless something global takes it: a place symbols.txt names is a macro in C
+        (its name, NAME_VA and NAME_BITS), and so is each function and register; else None."""
+        taken = getattr(self.emitter, "_guest_words", None)
+        if taken is None:
+            guest = self.emitter.guest
+            taken = self.emitter._guest_words = {word for name_ in
+                                                 [var[0] for var in guest.variables.values()] + list(guest.labels.values())
+                                                 for word in (name_, name_ + "_VA", name_ + "_BITS")}
+        return self.emitter.local_name(name) if name not in taken else None
+
     def memory(self, address, bits, key):
         found = self.struct_record(key)
         if found is not None and bits in INTEGER_BITS:
@@ -703,6 +866,8 @@ class X86Emitter(emit.Emitter):
                                     # hand a call is made to as C (direct_call, decompile.py)
         self.direct_used = {}       # function -> the names of those it calls as C (the headers its file needs)
         self.guest = None           # the game's memory by name (GuestNames, decompile.py)
+        self.typed_local_names = False  # a local named by the structure it points at or the field it is read
+                                    # from, through the typing's notes (X86Writer.local_hint); decompile.py
 
     @property
     def table(self):
