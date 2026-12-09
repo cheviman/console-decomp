@@ -3,7 +3,7 @@
 """
 Name:        recompiled.py
 Description: what a function left recompiled reads, writes and takes, as the decompiled C that calls it sees it
-Version:     0.4.3
+Version:     0.4.4
 Created:     27-10-2026
 Modified:    08-12-2026
 Author:      Sebastian Toyos
@@ -110,6 +110,8 @@ STACK_READS = frozenset((
 
 class NotKnown(Exception):
     pass
+
+FREED_LATER = -1      # icall_site: the words are the ones what comes after the call frees (Summaries.scan)
 
 
 class Summary:
@@ -332,7 +334,10 @@ class Summaries:
                         words = self.words_at(scan.instructions[address].next)
                         if words is not None and words < scan.callee_reads(scan.instructions[address]):
                             words = None
-                        if words is None:
+                        if words is None and site[2] == FREED_LATER:
+                            # no run saw where it goes, and nothing after it frees what it was handed
+                            scan.icalls[address] = None
+                        elif words is None:
                             self.icall_guessed.add(address)
                         else:
                             self.icall_guessed.discard(address)
@@ -820,8 +825,10 @@ class Scan:
         elif seen:
             if {summary.drops for summary in seen} != {drops}:
                 return None
-        elif drops or cleaned is None and state.pushed_all != 0:
+        elif drops:
             return None
+        elif cleaned is None and state.pushed_all != 0:
+            return drops, reads, FREED_LATER
         if drops:
             words = drops // 4
         elif cleaned is not None:
