@@ -3,9 +3,9 @@
 """
 Name:        disassembler.py
 Description: the game's x86 functions decoded: their instructions, where each goes, their jump tables
-Version:     0.4.0
+Version:     0.4.1
 Created:     26-10-2026
-Modified:    30-11-2026
+Modified:    09-12-2026
 Author:      Sebastian Toyos
 
 The functions are the ones xboxrecomp's disassembler found (analysis/disasm/functions.json), each the
@@ -28,11 +28,27 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.a
 XBE = os.path.join(REPO, "analysis", "default.xbe")
 ANALYSIS_JSON = os.path.join(REPO, "analysis", "default_analysis.json")
 FUNCTIONS = os.path.join(REPO, "analysis", "disasm", "functions.json")
+JOINED = os.path.join(REPO, "symbols", "joined_pieces.json")   # pieces of an owner's code the disassembler split off
 KERNEL_THUNK_COUNT = 512     # the entries of the XBE's table of the kernel's functions, at most
+# the game's and the engine's code (decompile.py's GAME_CODE_END): the tables among it are no instructions. Past it
+# the C runtime and XAPI keep the decoding they had (memmove's tables lie past where its function ends)
+TABLES_IN_CODE_END = 0x00147000
 
 FLOW_NONE, FLOW_BRANCH, FLOW_JUMP, FLOW_COMPUTED, FLOW_CALL, FLOW_RETURN, FLOW_STOP = range(7)
+NO_FALL_THROUGH = (FLOW_JUMP, FLOW_COMPUTED, FLOW_RETURN, FLOW_STOP)
 BRANCHES = {"je", "jne", "jb", "jae", "jbe", "ja", "js", "jns", "jl", "jge", "jle", "jg", "jo", "jno",
             "jp", "jnp", "jecxz"}
+
+
+def is_padding(instruction):
+    """An instruction the compiler pads with: nop, int3, "mov edi, edi", "lea esi, [esi]"."""
+    if instruction.mnemonic in ("nop", "int3"):
+        return True
+    operands = instruction.operands
+    return instruction.mnemonic in ("mov", "lea", "xchg") and len(operands) == 2         and operands[0].kind == "reg" and (operands[1].kind == "reg" and operands[1].reg == operands[0].reg
+                                           or instruction.mnemonic == "lea" and operands[1].kind == "mem"
+                                           and operands[1].base == operands[0].reg and operands[1].index is None
+                                           and operands[1].disp == 0)
 
 
 @dataclass(frozen=True)
@@ -75,6 +91,7 @@ class Function:
     end: int
     name: str
     instructions: dict = field(default_factory=dict)    # address -> Instruction, in order
+    data: list = field(default_factory=list)            # [start, end) of the jump tables and byte tables in it
 
 
 class Program:
@@ -89,6 +106,10 @@ class Program:
         self.kernel_thunks = (thunks, thunks + 4 * KERNEL_THUNK_COUNT)
         self.sections = [(s["name"], int(s["virtual_addr"], 16), s["virtual_size"], int(s["raw_addr"], 16),
                           s["raw_size"]) for s in analysis["sections"]]
+        self.joined = {}        # an owner's entry -> the pieces of code that run on its frame, read as its own
+        if os.path.exists(JOINED):
+            for join in json.load(open(JOINED)):
+                self.joined.setdefault(int(join["owner"], 16), []).append(int(join["piece"], 16))
         self.functions = {}
         self.callers = {}       # entry -> the functions that call or jump to it (the disassembler's own)
         for f in json.load(open(FUNCTIONS)):
@@ -117,14 +138,60 @@ class Program:
             end, name, _ = self.functions[entry]
             function = Function(entry, end, name)
             code = self.read(entry, end - entry)
-            listed = list(self.md.disasm(code, entry))
-            for position, insn in enumerate(listed):
-                instruction = self.convert(insn)
-                if instruction.flow == FLOW_COMPUTED and instruction.operands[0].kind == "mem":
-                    self.jump_table(instruction, listed[:position], function)
-                function.instructions[instruction.address] = instruction
+            self.decode(function, code, ())
+            if function.data and entry < TABLES_IN_CODE_END:
+                # the compiler's tables lie among the code (after the function's last "ret", mostly): what the
+                # first pass found of them is no instruction, so it is decoded again without them
+                self.decode(function, code, function.data)
+            for piece in self.joined.get(entry, ()):
+                self.join(function, piece)
             self.decoded[entry] = function
         return self.decoded[entry]
+
+    def join(self, function, piece):
+        """A piece the disassembler split off (a function of its own, but for the stack it runs on: the one its owner
+        laid, as the epilogue that pops what the owner pushed) read as the owner's code: its instructions are the
+        owner's, and the owner ends where the later of the two does (symbols/joined_pieces.json)."""
+        end, name, _ = self.functions[piece]
+        taken = Function(piece, end, name)
+        self.decode(taken, self.read(piece, end - piece), taken.data)
+        function.instructions.update(taken.instructions)
+        function.end = max(function.end, end)
+
+    def decode(self, function, code, data):
+        """The instructions of 'function' (its 'code', from its entry) but for the 'data' ranges, [start, end):
+        jump tables and the byte tables their indexes come from, which Capstone would take for code ("daa", "in"
+        and a branch out of the function, where a table's words are). Function.data gets the ranges the jump
+        tables found say."""
+        function.instructions = {}
+        function.data = []
+        listed, at = [], function.entry
+        while at < function.end:
+            inside = next((span for span in data if span[0] <= at < span[1]), None)
+            if inside is not None:
+                at = inside[1]
+                continue
+            following = min([start for start, _ in data if start > at] + [function.end])
+            decoded = list(self.md.disasm(code[at - function.entry:following - function.entry], at))
+            if not decoded:
+                break
+            kept = []
+            for insn in decoded:
+                instruction = self.convert(insn)
+                if instruction.flow == FLOW_COMPUTED and instruction.operands[0].kind == "mem":
+                    self.jump_table(instruction, listed, function)
+                kept.append(instruction)
+                listed.append(insn)
+            last = decoded[-1]
+            if data:
+                # the padding before a table and past the function's last jump or return runs into nothing
+                while kept and is_padding(kept[-1]) and (len(kept) == 1 or kept[-2].flow in NO_FALL_THROUGH):
+                    kept.pop()
+            for instruction in kept:
+                function.instructions[instruction.address] = instruction
+            at = last.address + last.size
+            if at < following:
+                break       # an undecodable byte: what follows it is not decoded, as it never was
 
     def convert(self, insn):
         operands = []
@@ -197,8 +264,10 @@ class Program:
                     and insn.operands[0].type == X.X86_OP_REG and insn.reg_name(insn.operands[0].reg) == guarded:
                 count = (insn.operands[1].imm & 0xFFFFFFFF) + 1
                 break
+        byte_table = None
         if indexed is not None:
             cases = self.read(indexed[1], count) if count is not None and count <= 1024 else None
+            byte_table = (indexed[1], indexed[1] + count) if cases else None
             count = max(cases) + 1 if cases and len(cases) >= count else None
         entries = self.table_entries(op.disp, count, function)
         if entries is None and indexed is not None and count is not None:
@@ -212,6 +281,9 @@ class Program:
             instruction.table = op.disp
             instruction.byte_table = indexed[1] if indexed is not None else None
             instruction.targets = tuple(entries)
+            for span in ((op.disp, op.disp + 4 * len(entries)), byte_table):
+                if span is not None and function.entry <= span[0] < function.end and span not in function.data:
+                    function.data.append((span[0], min(span[1], function.end)))
 
     def index_tables(self, entries):
         """{a jump table's address: its entries, one for each number of its index}, for the tables the
