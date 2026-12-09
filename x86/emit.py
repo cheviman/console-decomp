@@ -33,6 +33,7 @@ from decompiler import cprint, emit, structure
 from decompiler.stack import MEMORY_SP
 from v60 import ir
 
+from . import frame_view
 from .profile import ARG0, ARGUMENTS, EAX, FLOAT0, FLOATS, FRAME
 
 
@@ -497,6 +498,9 @@ class X86Writer(emit.FunctionWriter):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.printer = X86Printer(self)
+
+    def write(self):
+        return frame_view.typed(super().write())
 
     def struct_record(self, key):
         """(structure, C of the record's guest address, offset in it) for an access through a pointer to the
