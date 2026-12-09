@@ -522,11 +522,7 @@ class X86Writer(emit.FunctionWriter):
         decompile.py has not turned typed_local_names on, the core's."""
         if not getattr(self.emitter, "typed_local_names", False):
             return super().local_hint(variables, root, items)
-        found, how = self.field_hint(variables, items), "field"
-        if found is None:
-            found, how = self.structure_hint(variables, root, items), "structure"
-        if found is None:
-            found, how = self.passed_name(variables, root, items), "passed"
+        found, how = self.named_by(variables, root, items)
         stats = getattr(self.emitter, "hint_stats", None)
         if stats is not None:
             # (decompile.py --hint-stats: webs and their mentions, by what named them, or why nothing did)
@@ -537,6 +533,71 @@ class X86Writer(emit.FunctionWriter):
             stats[kind, "webs"] += 1
             stats[kind, "mentions"] += mentions
         return found
+
+    def named_by(self, variables, root, items, depth=0):
+        """(a name for the web, the rule that gave it), or (None, None): the first rule that has one. With
+        typed_def_names, two more: what the typing says each of its values points at, and the name of the one
+        variable it is a copy of."""
+        defs = getattr(self.emitter, "typed_def_names", False)
+        rules = (("field", lambda: self.field_hint(variables, items)),
+                 ("structure", lambda: self.structure_hint(variables, root, items)),
+                 ("typed value", lambda: self.def_hint(variables, items) if defs else None),
+                 ("passed", lambda: self.passed_name(variables, root, items)),
+                 ("copy", lambda: self.copy_hint(variables, root, items, depth) if defs else None))
+        for how, rule in rules:
+            name = rule()
+            if name is not None:
+                return name, how
+        return None, None
+
+    def def_hint(self, variables, items):
+        """The structure every value of a web is a pointer to, or a handle of, as the typing leaves it where
+        the value is made (def_kinds), whether or not anything is read through it: what GameObjectFromHandle
+        and GameObjectLastObject give for a handle symbols.txt types is that structure (entity), and the
+        handle itself is its handle (entity_handle). None unless all the values say the same (or one structure
+        that extends the others), at the record's start."""
+        kinds = getattr(self.emitter, "def_kinds", {}).get(self.entry)
+        if not kinds:
+            return None
+        found = set()
+        for item in items:
+            if item[0] == "def":
+                statement = variables.statement_of(item[1])
+                if isinstance(statement, ir.Call) and item[2] not in variables.new_values(statement) \
+                        and variables.passes_only(statement, item[2]):
+                    continue    # (the call hands the register back as it was: its value is an earlier one)
+            kind = kinds.get(item[1], {}).get(item[2]) if item[0] == "def" else None
+            if kind is None or kind[1] not in self.emitter.guest.structs:
+                return None
+            found.add(kind)
+        if not found or len({kind[0] for kind in found}) != 1 or any(kind[2] for kind in found):
+            return None
+        struct = self.one_structure({kind[1] for kind in found})
+        if struct is None:
+            return None
+        return self.typed_name(snake_case(struct) + ("_handle" if next(iter(found))[0] == "handle" else ""))
+
+    def copy_hint(self, variables, root, items, depth):
+        """A web whose one value is another variable as it is (ebp = weapon) takes that one's name (weapon_2
+        if the name is taken). None where it has more values, or the one copied has no name."""
+        if depth > 3 or len(items) != 1 or items[0][0] != "def":
+            return None
+        statement = variables.statement_of(items[0][1])
+        if not isinstance(statement, ir.SetReg) or not isinstance(statement.value, ir.Reg) or statement.value.bits != 32:
+            return None
+        sources = {variables.webs.find(definition) for definition in variables.uses.get(id(statement.value), ())}
+        if len(sources) != 1 or root in sources:
+            return None
+        source = sources.pop()
+        if not hasattr(self, "_web_items"):
+            self._web_items = {}
+            for item in list(variables.webs.parent):
+                self._web_items.setdefault(variables.webs.find(item), []).append(item)
+        theirs = self._web_items[source]
+        register = source[2] if source[0] == "def" else source[1]
+        if ("entry", register) in theirs and register in variables.entry_registers:
+            return variables.entry_names.get(register)
+        return variables.chosen_name(register, theirs) or self.named_by(variables, source, theirs, depth + 1)[0]
 
     def web_reads(self, variables):
         """{web root: reads of its values}, for hint_stats."""
@@ -612,6 +673,13 @@ class X86Writer(emit.FunctionWriter):
             return None
         return self.typed_name(sources.pop())
 
+    def one_structure(self, structs):
+        """The structure of 'structs', or the one that extends all the others (a record read as the structure
+        that extends it, and as the one it extends: the first); None otherwise."""
+        if len(structs) > 1:
+            structs = {one for one in structs if all(other == one or other in self.bases_of(one) for other in structs)}
+        return next(iter(structs)) if len(structs) == 1 else None
+
     def structure_hint(self, variables, root, items):
         """The structure a web's values point at, as a name (EntitySpec: entity_spec), when every access
         through them that the typing noted says the same, or the most derived of those that extend one
@@ -628,13 +696,8 @@ class X86Writer(emit.FunctionWriter):
                 if len(hit) == 5 and not hit[3] and isinstance(hit[2], ir.Reg) and hit[0] in self.emitter.guest.structs:
                     for definition in variables.uses.get(id(hit[2]), ()):
                         self._through.setdefault(variables.webs.find(definition), set()).add(hit[0])
-        structs = self._through.get(root, set())
-        if len(structs) > 1:
-            # (a record read as the structure that extends it, and as the one it extends: the first)
-            derived = [one for one in structs
-                       if all(other == one or other in self.bases_of(one) for other in structs)]
-            structs = set(derived)
-        return self.typed_name(snake_case(next(iter(structs)))) if len(structs) == 1 else None
+        struct = self.one_structure(self._through.get(root, set()))
+        return self.typed_name(snake_case(struct)) if struct else None
 
     def updates(self, variables, root, value):
         """Whether the arithmetic 'value' works a register out from the web 'root' itself (esi + 4 where esi is
@@ -806,6 +869,8 @@ class X86Emitter(emit.Emitter):
         self.guest = None           # the game's memory by name (GuestNames, decompile.py)
         self.typed_local_names = False  # a local named by the structure it points at or the field it is read
                                     # from, through the typing's notes (X86Writer.local_hint); decompile.py
+        self.typed_def_names = False    # a local named too by what its values point at (def_kinds: what the
+                                        # typing leaves where each is made) or the variable it copies; decompile.py
 
     def open_table(self, value):
         """Takes the table of the switch about to be written, whose value is 'value': a word read from a
