@@ -82,8 +82,21 @@ class Builder:
                 reached = self.amounts(self.reached(function))
                 if len(reached) == 1:
                     found = reached
+            if not found:
+                # no return of its own: a thunk that jumps to the function that returns for it (XAPI's
+                # "jmp XInitDevices"), which drops what that one does
+                self.dropped[entry] = None
+                found = {self.drops(target) for target in self.thunk_targets(function)}
+                if None in found:
+                    found = {None, None}
             self.dropped[entry] = found.pop() if len(found) == 1 else (0 if not found else None)
         return self.dropped[entry]
+
+    def thunk_targets(self, function):
+        """The functions a function with no return of its own jumps to (by a plain jump out of it)."""
+        return {instruction.targets[0] for instruction in function.instructions.values()
+                if instruction.flow == dis.FLOW_JUMP and instruction.targets[0] not in function.instructions
+                and instruction.targets[0] in self.program.functions and instruction.targets[0] != function.entry}
 
     def amounts(self, instructions):
         """What each return among the instructions drops."""
