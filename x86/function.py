@@ -3,9 +3,9 @@
 """
 Name:        function.py
 Description: the game's x86 functions as control-flow graphs of IR blocks
-Version:     0.3.0
+Version:     0.3.1
 Created:     26-10-2026
-Modified:    30-10-2026
+Modified:    08-12-2026
 Author:      Sebastian Toyos
 
 Takes the functions disassembler.py decodes and lifts every instruction to IR (lift.py for data, here
@@ -235,6 +235,16 @@ class Builder:
                 self.lift_icall(block, instruction)
                 return
             target = instruction.targets[0]
+            if target in self.program.functions and self.program.functions[target][1] == "crt_chkstk":
+                # _chkstk: SP down by what EAX holds, which the compiler sets right before it
+                size = next((before.operands[1].imm for before in decoded.instructions.values()
+                             if before.next == instruction.address and before.mnemonic == "mov"
+                             and before.operands[0].kind == "reg" and before.operands[0].reg == "eax"
+                             and before.operands[1].kind == "imm"), None)
+                if size is None:
+                    raise lift.Unsupported("_chkstk with a size not known")
+                block.statements.append(ir.SetReg(ESP, ir.op("sub", (ir.Reg(ESP), ir.const(size)), 32)))
+                return
             if self.depths is not None:
                 if target == self.ftol:
                     lifter = lift.Lifter(prefix=f"t{instruction.address:X}_")
