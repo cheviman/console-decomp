@@ -247,8 +247,13 @@ class Builder:
         lifter = lift.Lifter(prefix=f"t{instruction.address:X}_")
         address = lifter.read(instruction.operands[0], "callee")
         block.statements.extend(lifter.statements)
-        block.statements.append(ir.Effect(CALL_FRAME, (ir.Load(ir.op("add", (ir.Reg(ESP), ir.const(4)), 32), 32),)))
+        # the frame the jump leaves is the call's with its return address's slot taken off: SP goes up over
+        # it for the call, which pushes the return address in its place (x86_icall), and back down after,
+        # so that the arguments are at SP + 4 for the code it reaches as they were for this function
+        block.statements.append(ir.SetReg(ESP, ir.op("add", (ir.Reg(ESP), ir.const(4)), 32)))
+        block.statements.append(ir.Effect(CALL_FRAME, (ir.Load(ir.Reg(ESP), 32),)))
         block.statements.append(ir.Call(address=address, return_address=instruction.next))
+        block.statements.append(ir.SetReg(ESP, ir.op("sub", (ir.Reg(ESP), ir.const(4)), 32)))
         block.end = ir.Return()
 
     def constant(self, block, register):
