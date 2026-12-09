@@ -545,9 +545,41 @@ class X86Writer(emit.FunctionWriter):
         set it (as the core passes a register a function never sets)."""
         if self.never_set(index):
             return "0u"
+        held = self.inlined_value(self.current, index)
+        if held is not None:
+            return held     # (the value set for the call, put here)
         name = self.implicit_value(index)
         declared = set(self.widths) | {self.emitter.param_name(self.entry, value) for value in self.params + self.results}
         return name if name in declared else "0u"
+
+    def live_register(self, index, live):
+        """True if the register is read after the call being written, or if that is not known (a tail call's
+        end: what the function hands back)."""
+        return live is None or any(variable[0] == "r" and variable[1] == index for variable in live)
+
+    def direct_call(self, target, arguments, results, live, tail, handed=()):
+        """(the C name, what it returns) of the function written by hand a call can be made to as C: its own
+        arguments, what it hands back as its value (emitter.direct, decompile.py). None where it cannot: it
+        takes other arguments than the call pushes (the arguments of a function whose stack stays in memory
+        are there already), the caller reads the eax a function that hands nothing back leaves (unless eax is
+        one the original may leave as it was: then it goes in and comes out as the same variable), or it
+        is a jump to it."""
+        found = getattr(self.emitter, "direct", {}).get(target)
+        if found is None or target in getattr(self.emitter, "icalls", ()):
+            return None
+        name, count, kind = found
+        if sorted(arguments) != list(range(ARG0, ARG0 + count)) \
+                or tail and getattr(self.function, "memory_stack", False):
+            return None
+        eax = any(value[0] == "r" and value[1] == EAX for value in results)
+        if kind == "void" and eax and self.live_register(EAX, live) and EAX not in handed:
+            # (the C leaves g_eax as it was: that is what the callers read only where the original may leave it
+            # as it was too, and the variable goes in and comes out)
+            return None
+        if kind == "float" and not any(value[0] == "r" and value[1] == FLOAT0 for value in results) \
+                and target in getattr(self.emitter, "float_returns", ()):
+            return None
+        return name, kind
 
     def recompiled_call(self, target, return_address, tail=False, address=None):
         """A call of a function left recompiled (decompile.py, recompiled.py): the registers it reads, and
@@ -555,7 +587,9 @@ class X86Writer(emit.FunctionWriter):
         under the return address the original pushes (x86_call); what it hands back from the globals. From
         a function whose stack stays in memory its arguments are there already: only the return address
         goes on, and a jump to it pushes nothing (x86_jump). A call through a pointer is one of the code at
-        'address', which the recompiled code's tables find (x86_icall)."""
+        'address', which the recompiled code's tables find (x86_icall). A function written by hand as C is
+        called as C (direct_call): its arguments in the call, its value what it returns. What the callee
+        hands back in a register that nothing reads afterwards is not read back."""
         emitter = self.emitter
         by_value, by_pointer, returned = emitter.by_value(target), emitter.by_pointer(target), emitter.returned(target)
         params = emitter.signatures[target].params
@@ -570,24 +604,45 @@ class X86Writer(emit.FunctionWriter):
             elif not emitter.always_written(target, value) and \
                     (live is None or any(variable[0] == "r" and variable[1] == index for variable in live)):
                 handed.add(index)   # one it may leave as it was, which the caller reads afterwards
-        lines = [f"{REGISTER_GLOBALS[index]} = {self.register_input(index)};" for index in sorted(handed)]
+        results = [value for value in by_pointer] + ([returned] if returned is not None else [])
+        direct = self.direct_call(target, arguments, results, live, tail, handed)
+        # (a function written by hand reads no register but eax, which one that hands nothing back on some way
+        # leaves as it was (EAX_AS_CALLER_LEFT), and leaves the others as they were: the variable that goes in
+        # is the one that comes out, and neither goes through the globals)
+        passed = set(handed) - {EAX} if direct is not None else set()
+        lines = [f"{REGISTER_GLOBALS[index]} = {self.register_input(index)};" for index in sorted(handed - passed)]
         values = "".join(", " + self.register_input(index) for index in sorted(arguments))
         icalls = getattr(emitter, "icalls", {})
-        if target in icalls:
+        if direct is not None:
+            call = f"{direct[0]}({values[2:]})"
+            emitter.direct_used.setdefault(self.entry, set()).add(direct[0])
+        elif target in icalls:
             call = (f"x86_icall({self.exact(address)}, 0x{icalls[target]:08X}u, 0x{return_address:08X}u, "
                     f"{len(arguments)}{values})")
         elif tail and getattr(self.function, "memory_stack", False):
             call = f"x86_jump({emitter.names[target]}, 0x{getattr(self.function, 'laid_frame', 0):X}u)"
         else:
             call = f"x86_call({emitter.names[target]}, 0x{return_address or 0:08X}u, {len(arguments)}{values})"
-        results = [value for value in by_pointer] + ([returned] if returned is not None else [])
-        if returned is not None and returned[1] == EAX:
+        float_read = any(value[0] == "r" and value[1] == FLOAT0 for value in results)
+        # the value the call hands back as its own in eax: what the function returns, or the g_eax it leaves
+        eax_value = next((value for value in results if value[0] == "r" and value[1] == EAX), None)
+        if direct is not None and direct[1] == "float":
+            # (the double it returns, where the recompiled code leaves it on the x87's stack)
+            lines.append(f"{self.register_set(FLOAT0)} = {call};" if float_read else call + ";")
+            eax_value = None
+        elif direct is not None:
+            lines.append(f"{self.register_set(EAX)} = {call};" if direct[1] == "int" and eax_value is not None
+                         and self.live_register(EAX, live) else call + ";")
+        elif returned is not None and returned[1] == EAX and self.live_register(EAX, live):
             lines.append(f"{self.register_set(EAX)} = {call};")
         else:
             lines.append(call + ";")
+        # what else it hands back, read from the globals where something reads it after
         lines += [f"{self.register_set(value[1])} = {REGISTER_GLOBALS[value[1]]};"
-                  for value in results if not (value is returned and value[1] == EAX) and value[1] != FLOAT0]
-        if target in getattr(emitter, "float_returns", ()):
+                  for value in results if value[1] != FLOAT0 and self.live_register(value[1], live)
+                  and value[1] not in passed
+                  and not (value is eax_value and (direct is not None or value is returned))]
+        if direct is None and target in getattr(emitter, "float_returns", ()):
             # the float it hands back in st(0), off the recompiled code's stack, read or not
             read = any(value[1] == FLOAT0 for value in results)
             lines.append(f"{self.register_set(FLOAT0)} = x87_pop();" if read else "x87_pop();")
@@ -643,6 +698,9 @@ class X86Emitter(emit.Emitter):
         self.saved_locals = True
         self.flow = None
         self.recompiled = set()     # the functions called that stay recompiled (decompile.py)
+        self.direct = {}            # target -> (NAME, arguments, "int", "void" or "float") of a function written by
+                                    # hand a call is made to as C (direct_call, decompile.py)
+        self.direct_used = {}       # function -> the names of those it calls as C (the headers its file needs)
         self.guest = None           # the game's memory by name (GuestNames, decompile.py)
 
     def open_table(self, value):
