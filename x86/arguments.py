@@ -26,15 +26,20 @@ handed to a callee: stack.analyse's 'addresses') is a function of slots like the
 arguments and its saved registers too; only its frame of locals from the lowest address taken up to its
 return address stays in the guest's memory, where the original has it (guest_frame, in_frame): g_esp goes
 down to its bottom as the function starts and back at every way out, and the slots there and the
-addresses into them are places in memory from g_esp.
+addresses into them are places in memory from g_esp. Where the address taken is one of its arguments (a
+structure passed by value, a list of arguments handed on: "lea ecx, [esp + 8]" at an offset from 4 up), the
+frame takes in the arguments too, from the lowest address taken or the first argument up to the last one it
+takes (guest_args): it lays them out in memory as it starts, from ARG0 up, as a function whose whole stack
+stays in memory does (in_memory), and the slots of the others stay slots.
 """
 from decompiler.stack import FRAME_ADDRESS, MEMORY_SP
 from v60 import ir
 
 from .function import CALL_FRAME, TAIL_FRAME
-from .profile import ARG0, ARGUMENTS
+from .profile import ARG0, ARGUMENTS, EBP, EBX, EDI, ESI, FRAME
 
 OWN_SLOTS = -0x200000   # where a function keeps its arguments: slots of its own, below any its code makes
+CALLEE_SAVED = (EBX, EBP, ESI, EDI)   # the registers a function puts back as it found them
 
 
 class TooMany(Exception):
@@ -76,7 +81,8 @@ def counts(functions, outside=None, in_memory=None):
     the functions they call that are not among them take (recompiled.py); 'in_memory': what the ones
     whose stack stays in memory take (recompiled.py too: they read their arguments from memory)."""
     found = dict(outside or {})
-    found.update({entry: (in_memory or {}).get(entry, 0) if getattr(f, "memory_stack", False) else count(f)
+    found.update({entry: (in_memory or {}).get(entry, 0) if getattr(f, "memory_stack", False)
+                  else max((in_memory or {}).get(entry, 0), count(f)) if getattr(f, "guest_args", False) else count(f)
                   for entry, f in functions.items()})
     frames = {}
     for entry, f in functions.items():
@@ -172,6 +178,62 @@ def in_memory(function, counts, sites=None):
         entry.statements[:0] = frame
 
 
+def register_saves(function):
+    """The offsets of the stack slots of 'function' that only keep a callee-saved register from the
+    function's start and give it back ("mov [esp+0x1C], ebx" ... "mov ebx, [esp+0x1C]"): written only in the
+    first block, with the register as the function got it, and read only into the same register, and no
+    other slot shares their bytes. A frame in memory (guest_frame) leaves them slots, as a function that
+    keeps its locals in slots has them: preserved.py takes the register's save and restore out, and the
+    register is not one of the function's parameters."""
+    names, users = {}, {}
+    for block in function.blocks.values():
+        for statement in block.statements + [block.end]:
+            if isinstance(statement, ir.SetTemp):
+                names[statement.temp.name] = statement.value
+            for expression in ir.statement_expressions(statement):
+                for node in ir.walk(expression):
+                    if isinstance(node, ir.Temp):
+                        users.setdefault(node.name, []).append(statement)
+
+    def register_of(value):
+        if isinstance(value, ir.Temp):
+            value = names.get(value.name)
+        return value.index if isinstance(value, ir.Reg) and value.bits == 32 and value.index in CALLEE_SAVED else None
+
+    saved, bad, read_into, spans = {}, set(), {}, set()
+    first = function.blocks[function.entry]
+    written = set()
+    for block in function.blocks.values():
+        for statement in block.statements + [block.end]:
+            if isinstance(statement, ir.SetStack):
+                spans.add((statement.offset, statement.bits // 8))
+                register = register_of(statement.value) if statement.bits == 32 and block is first \
+                    and statement.offset < 0 else None
+                if register is None or register in written or saved.setdefault(statement.offset, register) != register:
+                    bad.add(statement.offset)
+            if block is first and isinstance(statement, ir.SetReg):
+                written.add(statement.index)
+            for expression in ir.statement_expressions(statement):
+                for node in ir.walk(expression):
+                    if not isinstance(node, ir.Stack):
+                        continue
+                    spans.add((node.offset, node.bits // 8))
+                    into = None
+                    if isinstance(statement, ir.SetReg) and statement.value is node and node.bits == 32:
+                        into = statement.index
+                    elif isinstance(statement, ir.SetTemp) and statement.value is node and node.bits == 32:
+                        later = users.get(statement.temp.name, [])
+                        if len(later) == 1 and isinstance(later[0], ir.SetReg) and later[0].value == statement.temp:
+                            into = later[0].index
+                    if into is None:
+                        bad.add(node.offset)
+                    else:
+                        read_into.setdefault(node.offset, set()).add(into)
+    return {offset for offset, register in saved.items()
+            if offset not in bad and read_into.get(offset) == {register}
+            and all(other == (offset, 4) or offset + 4 <= other[0] or other[0] + other[1] <= offset for other in spans)}
+
+
 def guest_frame(function):
     """For a function stack.analyse found addresses of its slots in (function.frame_addresses): sets
     function.guest_frame, the offset of the lowest byte of its frame that stays in memory (up to 0, its
@@ -181,11 +243,14 @@ def guest_frame(function):
     frame is laid out), more arguments than there are ARG registers, a read or write of two arguments at
     once."""
     function.guest_frame = None
+    function.guest_args = False
     taken = getattr(function, "frame_addresses", None)
     if not taken:
         return "no address of its stack taken"
     if max(taken) >= 0:
-        return "takes the address of its arguments or its return address"
+        if 0 in taken:
+            return "takes the address of its return address"
+        function.guest_args = True      # the arguments go in the frame (its top: rewrite)
     spans = set()
     for block in function.blocks.values():
         for statement in block.statements + [block.end]:
@@ -196,6 +261,8 @@ def guest_frame(function):
                     if isinstance(node, ir.Stack):
                         spans.add((node.offset, node.bits // 8))
     low = min(taken)
+    if function.guest_args:
+        low = min(low, 4)
     if walks_down(function):
         # a pointer that may go below the address it was taken from: the frame takes in every local the
         # function writes itself (each slot written but where SP stands, a push), not only the ones above
@@ -214,7 +281,7 @@ def guest_frame(function):
     for offset, size in spans:
         if offset < 0 < offset + size:
             return "a slot across its return address"
-        if offset >= 4 and (offset - 4) % 4 + size > 4:
+        if offset >= 4 and (offset - 4) % 4 + size > 4 and not function.guest_args:
             return "reads or writes bytes of two arguments at once"
     if any(function.entry in block.successors() for block in function.blocks.values()):
         return "a way back to its start"
@@ -222,6 +289,56 @@ def guest_frame(function):
         count(function)
     except TooMany as problem:
         return str(problem)
+    function.frame_free = {offset for offset in register_saves(function) if low <= offset < 0}
+    function.guest_frame = low
+    return None
+
+
+def overlap_frame(function):
+    """For a function two of whose slots share bytes without being the same slot (a double stored whole and
+    read as two words, a word stored whole and read by its bytes): the decompiler takes each slot for a
+    variable of its own, so the C would not see the one change the other. The stretch of its stack from the
+    lowest of the bytes shared to the highest is kept in memory, as a guest frame is (guest_frame, with its
+    top in guest_top: below the return address), and the slots outside it stay slots. Hands back None, or why
+    the function keeps all its stack in memory instead (the bytes shared are its arguments' or its return
+    address's)."""
+    spans = set()
+    for block in function.blocks.values():
+        for statement in block.statements + [block.end]:
+            if isinstance(statement, ir.SetStack):
+                spans.add((statement.offset, statement.bits // 8))
+            for expression in ir.statement_expressions(statement):
+                for node in ir.walk(expression):
+                    if isinstance(node, ir.Stack):
+                        spans.add((node.offset, node.bits // 8))
+    old_low = getattr(function, "guest_frame", None)
+    if old_low is not None:
+        spans = {(offset, size) for offset, size in spans if not old_low <= offset < 0}
+    ordered = sorted(spans)
+    shared = set()
+    for (offset, size), (next_offset, next_size) in zip(ordered, ordered[1:]):
+        if next_offset < offset + size:
+            shared |= {(offset, size), (next_offset, next_size)}
+    if not shared:
+        return None
+    # (a slot that overlaps two others is in a chain: the walk over the pairs has them all)
+    if any(offset < 4 and offset + size > 0 and not offset + size <= 0 for offset, size in shared if offset >= 0) \
+            or any(offset < 0 < offset + size for offset, size in shared):
+        return "two of its slots share bytes, across its return address"
+    if any(function.entry in block.successors() for block in function.blocks.values()):
+        return "two of its slots share bytes, and a way back to its start"
+    below = [(offset, size) for offset, size in shared if offset < 0]
+    among_arguments = [(offset, size) for offset, size in shared if offset >= 4]
+    lows = ([old_low] if old_low is not None else []) + [offset for offset, _ in below] +         ([4] if among_arguments else [])
+    top = max([0 if old_low is not None else -(1 << 30)] + [offset + size for offset, size in below])
+    top += -top % 4
+    low = min(lows)
+    low -= low % 4
+    if among_arguments:
+        function.guest_args = True      # the arguments go in the frame too (its top: rewrite)
+    elif old_low is None:
+        function.guest_top = top
+    function.frame_free = {offset for offset in register_saves(function) if low <= offset < top}
     function.guest_frame = low
     return None
 
@@ -260,14 +377,15 @@ def walks_down(function):
 def in_frame(function, statements, end):
     """The statements of a block of a function with a guest_frame, and its end, with the slots of the frame
     and the addresses into it places in memory from g_esp, which stands at the frame's bottom."""
-    low = function.guest_frame
-    sp = ir.Reg(MEMORY_SP, 32)
+    low, top = function.guest_frame, getattr(function, "guest_top", 0)
+    free = getattr(function, "frame_free", ())    # (the slots that keep a register stay slots: register_saves)
+    sp = ir.Reg(FRAME, 32)     # (the frame's base, which rewrite sets as it lowers g_esp)
 
     def place(offset):
         return sp if offset == low else ir.op("add", (sp, ir.const(offset - low)), 32)
 
     def change(node):
-        if isinstance(node, ir.Stack) and low <= node.offset < 0:
+        if isinstance(node, ir.Stack) and low <= node.offset < top and node.offset not in free:
             return ir.Load(place(node.offset), node.bits)
         if isinstance(node, ir.Op) and node.name == FRAME_ADDRESS:
             offset = node.args[0].value
@@ -276,7 +394,7 @@ def in_frame(function, statements, end):
     placed = []
     for statement in statements:
         ir.map_statement(statement, change)
-        if isinstance(statement, ir.SetStack) and low <= statement.offset < 0:
+        if isinstance(statement, ir.SetStack) and low <= statement.offset < top and statement.offset not in free:
             stored = ir.Store(place(statement.offset), statement.value, statement.bits)
             stored.origin = getattr(statement, "origin", None)
             statement = stored
@@ -340,6 +458,8 @@ def rewrite(functions, counts, sites=None):
         if getattr(function, "memory_stack", False):
             in_memory(function, counts, sites)
             continue
+        if getattr(function, "guest_args", False):
+            function.guest_top = 4 + 4 * counts[function.entry]     # its arguments are in the frame
         for block in function.blocks.values():
             statements = []
             for position, statement in enumerate(block.statements):
@@ -371,22 +491,28 @@ def rewrite(functions, counts, sites=None):
         pass_pushes(function)
         forward_constants(function)
         taken = counts[function.entry]
-        if taken:
+        framed_args = getattr(function, "guest_args", False)
+        if taken and not framed_args:
             entry = function.blocks[function.entry]
             entry.statements[:0] = [placed(ir.SetStack(own_slot(4 + 4 * n), ir.Reg(ARG0 + n)), function.entry)
                                     for n in range(taken)]
             read_in_place(function, taken)
         low = getattr(function, "guest_frame", None)
         if low is not None:
-            # g_esp down to the frame's bottom as it starts, and back at every way out
+            # g_esp down to the frame's bottom as it starts, and back at every way out; a frame with the
+            # arguments in it is as tall as it is from its bottom to their last word, and lays them out
+            size = getattr(function, "guest_top", 0) - low
             sp = ir.Reg(MEMORY_SP, 32)
             for block in function.blocks.values():
                 if isinstance(block.end, (ir.Return, ir.TailCall)):
-                    block.statements.append(placed(ir.SetReg(MEMORY_SP, ir.op("add", (sp, ir.const(-low)), 32)),
+                    block.statements.append(placed(ir.SetReg(MEMORY_SP, ir.op("add", (sp, ir.const(size)), 32)),
                                                    getattr(block.end, "origin", function.entry)))
             entry = function.blocks[function.entry]
-            entry.statements.insert(0, placed(ir.SetReg(MEMORY_SP, ir.op("sub", (sp, ir.const(-low)), 32)),
-                                              function.entry))
+            base = ir.Reg(FRAME, 32)
+            laid = [placed(ir.Store(ir.op("add", (base, ir.const(4 + 4 * n - low)), 32), ir.Reg(ARG0 + n), 32),
+                           function.entry) for n in range(taken if framed_args else 0)]
+            entry.statements[:0] = [placed(ir.SetReg(MEMORY_SP, ir.op("sub", (sp, ir.const(size)), 32)), function.entry),
+                                    placed(ir.SetReg(FRAME, sp), function.entry)] + laid
 
 
 def slot_reads(statement):
@@ -464,9 +590,10 @@ def forward_constants(function):
     def constant(value):
         if isinstance(value, ir.Const):
             return True
-        if framed and isinstance(value, ir.Reg) and value.index == MEMORY_SP:
+        if framed and isinstance(value, ir.Reg) and value.index in (MEMORY_SP, FRAME):
             return True
-        return framed and isinstance(value, ir.Op) and value.name == "add" and isinstance(value.args[1], ir.Const)             and isinstance(value.args[0], ir.Reg) and value.args[0].index == MEMORY_SP
+        return framed and isinstance(value, ir.Op) and value.name == "add" and isinstance(value.args[1], ir.Const) \
+            and isinstance(value.args[0], ir.Reg) and value.args[0].index in (MEMORY_SP, FRAME)
     for block in function.blocks.values():
         known = {}      # offset -> the constant the block last wrote there whole
 

@@ -197,6 +197,9 @@ def lift_data(lifter, instruction):
         write(ops[0], (ir.zext if name == "movzx" else ir.sext)(value, ops[0].bits))
         return True
     if name == "lea":
+        if ops[1].kind == "mem" and ops[1].base == ops[0].reg and ops[1].index is None and ops[1].disp == 0 \
+                and ops[1].segment is None:
+            return True     # "lea esp, [esp]", the compiler's padding in a loop's alignment: nothing, ESP included
         write(ops[0], lifter.address(ops[1]))
         return True
     if name == "xchg":

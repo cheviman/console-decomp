@@ -58,7 +58,8 @@ def overlapping_slots(f):
                     if isinstance(node, ir.Stack):
                         spans.add((node.offset, node.bits // 8))
     if low is not None:
-        spans = {(offset, size) for offset, size in spans if not low <= offset < 0}
+        top = 1 << 30 if getattr(f, "guest_args", False) else getattr(f, "guest_top", 0)   # (a frame with its arguments in it)
+        spans = {(offset, size) for offset, size in spans if not low <= offset < top}
     ordered = sorted(spans)
     for (offset, size), (next_offset, next_size) in zip(ordered, ordered[1:]):
         if next_offset < offset + size:
