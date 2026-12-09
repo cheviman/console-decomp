@@ -3,7 +3,7 @@
 """
 Name:        recompiled.py
 Description: what a function left recompiled reads, writes and takes, as the decompiled C that calls it sees it
-Version:     0.4.4
+Version:     0.4.5
 Created:     27-10-2026
 Modified:    08-12-2026
 Author:      Sebastian Toyos
@@ -79,7 +79,7 @@ UNSEEN_CALLS_WRITE = frozenset((register, part) for register in (EAX, ECX, EDX) 
 # x87's stack, none on the guest's, EAX, ECX and EDX theirs to change. Inside, they run on through their
 # return address and jump about in code they share, which the scan does not follow.
 CONTRACTS = {name: (frozenset(), UNSEEN_CALLS_WRITE, frozenset(), 0, 0)
-             for name in ("crt_CIacos", "crt_CIasin", "crt_CIpow_default", "crt_CIfmod")}
+             for name in ("crt_CIacos", "crt_CIasin", "crt_CIpow", "crt_CIpow_default", "crt_CIfmod")}
 # the bytes of arguments each of the kernel's functions drops, by its ordinal: xboxrecomp's
 # stdcall_args_for_ordinal, which its kernel bridges keep the stack even by (the XBE's table of the
 # kernel's functions is the program's: disassembler.Program.kernel_thunks)

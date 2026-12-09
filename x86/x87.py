@@ -4,9 +4,9 @@
 Name:        x87.py
 Description: how deep the x87's register stack is at each instruction of a function, and which functions
              hand back a value in st(0)
-Version:     0.1.1
+Version:     0.2.0
 Created:     28-10-2026
-Modified:    30-11-2026
+Modified:    08-12-2026
 Author:      Sebastian Toyos
 
 The x87 keeps its values on a stack of eight registers, st(0) its top. In compiled C the stack is empty
@@ -38,12 +38,13 @@ DEPTH = 8
 
 # The C runtime's functions the walk does not follow: what each takes from the stack and leaves on it.
 # The x87 helpers (MSVC's "intrinsics") take their arguments from it and hand their result back in st(0),
-# or in eax for _ftol2, and jump about in code they share; theirs is the C runtime's contract. memmove
+# or in eax for _ftol2, and jump about in code they share; theirs is the C runtime's contract (_CIpow by
+# either name: crt_CIpow is its entry, which jumps to what the byte match calls crt_CIpow_default). memmove
 # keeps its jump tables among its code, where decoding it in a line stops; followed by all its ways, its
 # tables' indexes bounded by the code before each jump, it has no x87 nor MMX instruction and no call
 # (Robotech's, 829 bytes: 792 of them code and tables, the rest fill; 30-11-2026).
-HELPERS = {"crt_ftol2": (1, 0), "crt_CIacos": (1, 1), "crt_CIasin": (1, 1), "crt_CIpow_default": (2, 1),
-           "crt_CIfmod": (2, 1), "crt_memmove": (0, 0)}
+HELPERS = {"crt_ftol2": (1, 0), "crt_CIacos": (1, 1), "crt_CIasin": (1, 1), "crt_CIpow": (2, 1),
+           "crt_CIpow_default": (2, 1), "crt_CIfmod": (2, 1), "crt_memmove": (0, 0)}
 
 
 def change(mnemonic):
@@ -185,13 +186,15 @@ class Unsupported(Exception):
 
 class State:
     """What a block's instructions have left that a later one reads: the values the last compare set
-    against each other, the compare whose condition bits AH holds (fnstsw ax), and the outcomes the
-    flags of "test ah, mask" stand for."""
+    against each other, the compare whose condition bits AH holds (fnstsw ax), the outcomes the
+    flags of "test ah, mask" stand for, and, for a "test ah, mask" whose compare another block made,
+    what AH held and the mask, for its PF."""
 
     def __init__(self):
         self.compare = None      # (a, b)
         self.status = None       # (a, b)
         self.test = None         # (a, b, outcomes when ZF is set, outcomes when PF is set)
+        self.parity = None       # (AH at the test, the mask)
 
 
 def register(depth, i):
@@ -313,6 +316,13 @@ def lift(lifter, instruction, depth, state):
     if name in ("fsin", "fcos"):
         set_st(0, ir.op("f.helper:x87_" + name[1:], (st(depth, 0),), 64))
         return
+    if name == "fptan":
+        # the tangent in st(0)'s place and then 1 on top of it (an angle past 2^63, which would leave the
+        # stack as it was, is not one of a compiled program's)
+        angle = lifter.temp(st(depth, 0), "angle")
+        set_st(0, ir.op("f.helper:x87_tan", (angle,), 64))
+        set_st(0, ir.op("f.helper:x87_tan_one", (angle,), 64), depth + 1)
+        return
     if name == "fpatan":
         set_st(1, ir.op("f.helper:atan2", (st(depth, 1), st(depth, 0)), 64))
         return
@@ -361,11 +371,31 @@ def lift_test(lifter, instruction, state):
     for flag in ("s", "ov", "cy"):
         lifter.emit(ir.SetFlag(flag, ir.const(0, 1)))
     state.test = (a, b, zero, parity)
+    state.parity = None
     return True
+
+
+def tested_bits(lifter, instruction):
+    """What "test ah, mask" leaves for a later "jp" or "jnp" when its compare is not one of this block's:
+    (AH, held where the branch reads it, the mask); None for any other instruction."""
+    ops = instruction.operands
+    if instruction.mnemonic != "test" or len(ops) != 2 or ops[0].kind != "reg" or ops[0].reg != "ah" \
+            or ops[1].kind != "imm":
+        return None
+    return lifter.temp(lifter.read_register("ah"), "status"), ops[1].imm & 0xFF
+
+
+def parity_condition(code, value, mask):
+    """The condition of "jp" or "jnp" after "test value, mask": PF, set when the bits of value & mask are
+    an even number of ones (x86.h: x86_parity_even)."""
+    even = ir.op("helper:x86_parity_even", (ir.op("and", (value, ir.const(mask, 8)), 8),), 1)
+    return even if code == "p" else ir.op("eq", (even, ir.const(0, 1)), 1)
 
 
 def branch_condition(code, state):
     """The condition of "j<code>" on the flags of a compare's test, or None when they are not that."""
+    if state.test is None and code in ("p", "np") and state.parity is not None:
+        return parity_condition(code, *state.parity)
     if state.test is None or code not in ("e", "ne", "p", "np"):
         return None
     a, b, zero, parity = state.test
@@ -384,7 +414,8 @@ def lift_ftol(lifter, depth):
 
 # The C runtime's x87 helpers the C calls by their contract (recompiled.CONTRACTS): x86.h's expression for
 # each, which hands the values to the recompiled helper on the recompiled code's stack
-CRT_HELPERS = {"crt_CIacos": "x87_CIacos", "crt_CIasin": "x87_CIasin", "crt_CIfmod": "x87_CIfmod"}
+CRT_HELPERS = {"crt_CIacos": "x87_CIacos", "crt_CIasin": "x87_CIasin", "crt_CIfmod": "x87_CIfmod",
+               "crt_CIpow": "x87_CIpow"}
 
 
 def lift_crt(lifter, name, takes, depth, return_address):

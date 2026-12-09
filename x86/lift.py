@@ -3,9 +3,9 @@
 """
 Name:        lift.py
 Description: translates decoded x86 data instructions into IR statements that do what the Pentium III does
-Version:     0.2.0
+Version:     0.3.0
 Created:     26-10-2026
-Modified:    29-10-2026
+Modified:    08-12-2026
 Author:      Sebastian Toyos
 
 The registers are the decompiler's (profile.py): EAX to EDI are 32-bit registers whose parts AX, AL and AH
@@ -49,10 +49,11 @@ def mask(bits):
 class Lifter:
     """The IR statements of one instruction."""
 
-    def __init__(self, prefix="t"):
+    def __init__(self, prefix="t", ecx=None):
         self.statements = []
         self.prefix = prefix
         self.count = 0
+        self.ecx = ecx          # the constant ECX holds before the instruction, where the block says
 
     def emit(self, statement):
         self.statements.append(statement)
@@ -348,6 +349,8 @@ def lift_data(lifter, instruction):
 
     if name.startswith("rep ") or name in ("stosb", "stosw", "stosd", "movsb", "movsw", "movsd"):
         return string(lifter, name)
+    if name in ("repe cmpsb", "repe cmpsw", "repe cmpsd"):
+        return compare_strings(lifter, STRING_BITS[name[-1]])
     return False
 
 
@@ -384,6 +387,35 @@ def shift(lifter, name, ops):
             new = ir.op("select", (ir.op("eq", (count, ir.const(0, 8)), 1), ir.Flag(flag), new), 1)
         lifter.emit(ir.SetFlag(flag, new))
     lifter.write(ops[0], result)
+    return True
+
+
+def compare_strings(lifter, bits):
+    """REPE CMPS: ESI's units set against EDI's until a pair differs or ECX of them have been (x86.h:
+    x86_repe_cmps8... say how many that was). ESI and EDI move on past those and ECX drops by them; the
+    flags are the last pair's, as CMP sets them. ECX has to be a constant the block gave it, and not 0
+    (which would leave the flags as they were): compiled code's memcmp of a known length."""
+    if not lifter.ecx:
+        raise Unsupported("repe cmps of a count not known")
+    size = bits // 8
+    source = lifter.temp(ir.Reg(ESI), "source")
+    target = lifter.temp(ir.Reg(EDI), "target")
+    count = lifter.temp(ir.Reg(ECX), "count")
+    compared = lifter.temp(ir.op(f"helper:x86_repe_cmps{bits}", (source, target, count), 32), "compared")
+    step = compared if size == 1 else ir.op("mul", (compared, ir.const(size)), 32)
+    lifter.emit(ir.SetReg(ESI, ir.op("add", (source, step), 32)))
+    lifter.emit(ir.SetReg(EDI, ir.op("add", (target, step), 32)))
+    lifter.emit(ir.SetReg(ECX, ir.op("sub", (count, compared), 32)))
+    # the last pair, read again as loads: what the flags describe is memory until something writes it
+    last = ir.op("sub", (step, ir.const(size)), 32)
+    value = lifter.load(ir.op("add", (source, last), 32), bits, "value")
+    other = lifter.load(ir.op("add", (target, last), 32), bits, "other")
+    result = lifter.temp(ir.op("sub", (value, other), bits), "result")
+    borrow = ir.const(0, 1)
+    lifter.emit(ir.SetFlag("cy", ir.op("carry_sub", (value, other, borrow), 1)))
+    lifter.emit(ir.SetFlag("ov", ir.op("overflow_sub", (value, other, borrow), 1)))
+    lifter.emit(ir.SetFlag("z", ir.op("eq", (value, other), 1)))
+    lifter.emit(ir.SetFlag("s", ir.bit(result, bits - 1)))
     return True
 
 
