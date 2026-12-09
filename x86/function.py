@@ -26,9 +26,11 @@ what its own compare left (joins_of, go). A "test ah, mask" whose compare is in 
 the "jp" after it the parity of AH's bits under the mask.
 
 A call through a pointer is a call of the code at the address its operand holds, where what it drops is
-certain (recompiled.py, Summaries.icalls). What is not translated yet raises lift.Unsupported: an SSE
-instruction, an x87 one past those, a call through a pointer whose drop is a guess, a jump through a
-pointer, a branch on PF other than after a "test ah, mask".
+certain (recompiled.py, Summaries.icalls); a jump through a pointer that is no table's, where that is certain,
+is that call with this function's arguments, and the function returns after it (lift_ijump). What is not
+translated yet raises lift.Unsupported: an SSE instruction, an x87 one past those, a call through a pointer
+whose drop is a guess, a jump through a pointer whose drop is not certain, a branch on PF other than after a
+"test ah, mask".
 """
 from decompiler.function import Block, Function
 from v60 import ir
@@ -220,6 +222,22 @@ class Builder:
         if drops:
             block.statements.append(ir.SetReg(ESP, ir.op("add", (ir.Reg(ESP), ir.const(drops)), 32)))
 
+    def lift_ijump(self, block, instruction):
+        """A jump through a pointer that is no table's, where what it drops is certain (recompiled.py, Summaries.icalls:
+        every call of the function drops its arguments right after it): code the compiler cannot see that returns for
+        this function, with this function's own arguments (AIAnswerStateRequest's "jmp eax"). It is a call of the code
+        at the address the operand holds, with the arguments from above the return address, and the function returns
+        where the call does."""
+        site = self.icalls.get(instruction.address)
+        if site is None:
+            raise lift.Unsupported(f"jmp {instruction.op_str}")
+        lifter = lift.Lifter(prefix=f"t{instruction.address:X}_")
+        address = lifter.read(instruction.operands[0], "callee")
+        block.statements.extend(lifter.statements)
+        block.statements.append(ir.Effect(CALL_FRAME, (ir.Load(ir.op("add", (ir.Reg(ESP), ir.const(4)), 32), 32),)))
+        block.statements.append(ir.Call(address=address, return_address=instruction.next))
+        block.end = ir.Return()
+
     def constant(self, block, register):
         """The constant the block's last write of 'register' gave it; None where that was not one, a call
         came after it or the block has not written it."""
@@ -309,7 +327,8 @@ class Builder:
             return
         if flow == dis.FLOW_COMPUTED:
             if instruction.table is None:
-                raise lift.Unsupported(f"jmp {instruction.op_str}")
+                self.lift_ijump(block, instruction)
+                return
             lifter = lift.Lifter(prefix=f"t{instruction.address:X}_")
             address = lifter.read(instruction.operands[0], "case")
             block.statements.extend(lifter.statements)

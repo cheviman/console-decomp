@@ -323,6 +323,10 @@ class Summaries:
             try:
                 scan = Scan(self, entry, mode)
                 found = scan.run()
+                # a jump through a pointer is a call of the code it reaches, with the words this function reads
+                # from its own arguments (function.py, lift_ijump)
+                for address, reads in scan.jumps.items():
+                    scan.icalls[address] = (0, reads, found.arguments)
                 self.site_words[entry] = scan.words
                 for return_address in scan.words:
                     self.site_scans.setdefault(return_address, set()).add(entry)
@@ -444,6 +448,7 @@ class Scan:
         self.exits = []
         self.drops = set()
         self.icalls = {}
+        self.jumps = {}         # a jump through a pointer (pointer_jump) -> the registers its code reads
         self.words = {}
 
     def run(self):
@@ -842,7 +847,10 @@ class Scan:
             words = next((pushed // 4 for pushed in (state.pushed, state.pushed_all)
                           if pushed is not None and pushed // 4 >= needed), None)
             if words is None:
-                return None
+                # what was pushed is not known here (a loop's head, where the ways in push different words:
+                # GameObjectChangeState's two calls of a state function, freed together by the "add esp"
+                # that ends the loop): the words are the ones what comes after the call frees, or none
+                return drops, reads, FREED_LATER
         return drops, reads, words
 
     def cleaned_words(self, instruction):
@@ -1139,8 +1147,9 @@ class Scan:
         if not dropped:
             return None
         exit_state = state.copy()
-        self.take(exit_state, Summary(self.unseen_reads(instruction, state), UNSEEN_CALLS_WRITE, UNSEEN_CALLS_WRITE,
-                                      0, 0, escapes=True), 4)
+        reads = self.unseen_reads(instruction, state)
+        self.take(exit_state, Summary(reads, UNSEEN_CALLS_WRITE, UNSEEN_CALLS_WRITE, 0, 0, escapes=True), 4)
+        self.jumps[instruction.address] = reads
         self.drops.add(0)
         self.exits.append(list(exit_state.status))
         return []
