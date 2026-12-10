@@ -33,6 +33,7 @@ from decompiler import cprint, emit, structure
 from decompiler.stack import MEMORY_SP
 from v60 import ir
 
+from . import frame_view
 from .profile import ARG0, ARGUMENTS, EAX, FLOAT0, FLOATS, FRAME
 
 
@@ -931,6 +932,9 @@ class X86Writer(emit.FunctionWriter):
                     if re.search(rf"(?<![\w.>]){name}(?![\w{FLOAT_READ}])", loaded):
                         rejected.add(name)
         return rejected
+
+    def write(self):
+        return frame_view.typed(super().write())
 
     def struct_record(self, key):
         """(structure, C of the record's guest address, offset in it) for an access through a pointer to the
