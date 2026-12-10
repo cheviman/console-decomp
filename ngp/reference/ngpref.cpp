@@ -2,9 +2,9 @@
  *    Name:        ngpref.cpp
  *    Description: the reference: a Neo Geo Pocket Color game's original program, with the console's BIOS, on
  *                 MAME's cores (TMP95C061, Z80, T6W28, K2GE), frame by frame from a controls script
- *    Version:     0.1.0
+ *    Version:     0.1.1
  *    Created:     26-11-2026
- *    Modified:    28-11-2026
+ *    Modified:    10-12-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -1754,14 +1754,16 @@ void write_jumps(const std::string &path)
 	}
 }
 
-// The console's memories at the end of a frame, a file each: DIR/FRAME_main_ram.bin...
+// The console's memories at the end of a frame, a file each: DIR/FRAME_main_ram.bin... The ones the state hash reads:
+// with --runtime-board the runtime's K2GE and the sound RAM the hash takes, and the cartridge's save area
 void dump_frame(const std::string &folder, uint64_t frame)
 {
 	const struct { const char *name; const void *data; size_t size; } memories[] = {
 		{ "main_ram", ngp_board.main_ram, sizeof(ngp_board.main_ram) },
-		{ "sound_ram", ngp_board.sound_ram, sizeof(ngp_board.sound_ram) },
+		{ "sound_ram", hashed_sound_ram(), sizeof(ngp_board.sound_ram) },
 		{ "io", ngp_board.io, sizeof(ngp_board.io) },
-		{ "k2ge", nv_memory(), 0x4000 },
+		{ "k2ge", g_runtime_board_on ? g_runtime_k2ge : nv_memory(), 0x4000 },
+		{ "save", ngp_board.save, 0x4000 },
 	};
 	for (const auto &memory : memories)
 	{

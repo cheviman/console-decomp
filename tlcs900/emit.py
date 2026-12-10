@@ -4,9 +4,9 @@
 Name:        emit.py
 Description: writes a Neo Geo Pocket Color game's TLCS-900/H functions as C, through arcade-decomp's decompiler
              writer (decompiler/emit.py)
-Version:     0.1.0
+Version:     0.1.1
 Created:     29-11-2026
-Modified:    29-11-2026
+Modified:    10-12-2026
 Author:      Sebastian Toyos
 
 The decompiler's FunctionWriter does the work; this gives it the console's memory and the TLCS-900/H's effects, as
@@ -174,6 +174,11 @@ def name_registers(named, names, accesses):
 			item = memory.Item(value, f"{memory.hardware_area(value)}_{value:06X}", 8)
 			item.unnamed = True
 			named.hardware[value] = item
+	# (a byte inside a register the code reaches as a word, which got no place of its own: 8035h, inside 8034h)
+	for address, _ in accesses:
+		if isinstance(address, ir.Const) and address.value not in named.hardware and address.value in names \
+				and memory.hardware_area(address.value) is not None:
+			named.hardware[address.value] = memory.Item(address.value, names[address.value], 8)
 	left = []
 	for address, item in sorted(named.hardware.items()):
 		if not item.unnamed and not MADE_UP.fullmatch(item.name):
