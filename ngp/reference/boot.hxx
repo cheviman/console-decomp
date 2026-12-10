@@ -1,16 +1,17 @@
 /**
  *    Name:        boot.hxx
  *    Description: ngpref's --boot: the BIOS's boot in C (ngp/bios.h) put in place of the BIOS's at the hand-over
- *    Version:     0.1.0
+ *    Version:     0.2.0
  *    Created:     27-11-2026
- *    Modified:    27-11-2026
+ *    Modified:    10-12-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
  *    At the hand-over (handover.hxx's: the first instruction at the cartridge's entry) the boot in C runs, with
  *    what a host gives it taken from the BIOS's run: whether the NVRAM was loaded, the frames since the last
- *    battery reading (6C18), the language (6F87) and the date the BIOS wrote at 091-097; and from the BIOS's dump,
- *    the palette it puts in 008380-0083FF (NGP_BIOS_MONO_PALETTE). Its writes are put in
+ *    battery reading (6C18), the language (6F87) and the date the BIOS wrote at 091-097. The palette it puts in
+ *    008380-0083FF is its own constants (ngp_bios_mono_palette), checked once against the dump's 16 bytes at
+ *    FF50B5 (NGP_BIOS_MONO_PALETTE): a difference stops ngpref. Its writes are put in
  *    place of what the BIOS left: the work RAM as it was at power on, the I/O at 000080-0000BF as at power on and
  *    the K2GE's 16 KB as its reset leaves them (ngp_k2ge_reset), each with the boot's writes; the K2GE's status
  *    at 010 is the chip's timing and is kept. The rest of the console goes on as the BIOS left it, and the boot
@@ -116,7 +117,20 @@ void boot_instruction()
 	g_boot_settings.language = g_handover_main_ram[0x2F87];
 	for (uint32_t index = 0; index < 7; index++)
 		g_boot_settings.date[index] = g_bios_last[0x91 + index];
-	g_boot_settings.mono_palette = ngp_board.bios + (NGP_BIOS_MONO_PALETTE - 0xFF0000u);
+	// The boot's palette is constants: they must be the dump's own 16 bytes at FF50B5
+	if (std::memcmp(ngp_bios_mono_palette, ngp_board.bios + (NGP_BIOS_MONO_PALETTE - 0xFF0000u),
+			NGP_BIOS_MONO_PALETTE_SIZE) != 0)
+	{
+		std::fprintf(stderr, "ngpref --boot: the boot's palette constants are not the BIOS's bytes at %06X:", (unsigned)NGP_BIOS_MONO_PALETTE);
+		std::fprintf(stderr, "\n  boot's:");
+		for (uint32_t index = 0; index < NGP_BIOS_MONO_PALETTE_SIZE; index++)
+			std::fprintf(stderr, " %02X", ngp_bios_mono_palette[index]);
+		std::fprintf(stderr, "\n  BIOS's:");
+		for (uint32_t index = 0; index < NGP_BIOS_MONO_PALETTE_SIZE; index++)
+			std::fprintf(stderr, " %02X", ngp_board.bios[NGP_BIOS_MONO_PALETTE - 0xFF0000u + index]);
+		std::fprintf(stderr, "\n");
+		std::exit(1);
+	}
 	ngp_bios_boot(&g_boot_settings, g_handover_entry, boot_write, &g_boot_cpu);
 
 	// The boot's console: the RAM and the I/O from power on, the K2GE from its reset, with the boot's writes

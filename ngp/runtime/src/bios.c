@@ -1,9 +1,9 @@
 /**
  *    Name:        bios.c
  *    Description: the Neo Geo Pocket Color BIOS's boot in C (ngp/bios.h)
- *    Version:     0.1.0
+ *    Version:     0.2.0
  *    Created:     27-11-2026
- *    Modified:    27-11-2026
+ *    Modified:    10-12-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -18,6 +18,14 @@
 #include "ngp/bios.h"
 
 #include <string.h>
+
+/* The BIOS's first set of monochrome palettes, 8 colours as 12-bit words: the 16 bytes at FF50B5 of the BIOS, which
+   its boot (Bios_LoadPalSet) puts 8 times in 008380-0083FF. ngpref --boot compares them with the BIOS's dump each
+   time it runs the boot */
+const uint8_t ngp_bios_mono_palette[NGP_BIOS_MONO_PALETTE_SIZE] =
+{
+	0xFF, 0x0F, 0xDD, 0x0D, 0xBB, 0x0B, 0x99, 0x09, 0x77, 0x07, 0x44, 0x04, 0x33, 0x03, 0x00, 0x00
+};
 
 static void write16(void (*write)(uint32_t address, uint8_t data), uint32_t address, uint16_t value)
 {
@@ -192,7 +200,7 @@ void ngp_bios_boot(const ngp_boot *boot, uint32_t entry, void (*write)(uint32_t 
 		}
 	}
 
-	/* 008380-0083FF: 8 times the same 16 bytes, a table of the BIOS's that the host gives */
+	/* 008380-0083FF: 8 times the same 16 bytes, the BIOS's table at FF50B5 (ngp_bios_mono_palette) */
 	{
 		uint32_t palette;
 		uint32_t index;
@@ -201,7 +209,7 @@ void ngp_bios_boot(const ngp_boot *boot, uint32_t entry, void (*write)(uint32_t 
 		{
 			for (index = 0; index < NGP_BIOS_MONO_PALETTE_SIZE; index++)
 			{
-				write(0x008380 + palette * 16 + index, boot->mono_palette[index]);
+				write(0x008380 + palette * 16 + index, ngp_bios_mono_palette[index]);
 			}
 		}
 	}

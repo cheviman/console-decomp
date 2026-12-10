@@ -3,9 +3,9 @@
  *    Description: what a Neo Geo Pocket Color game's decompiled C (console-decomp's tlcs900/emit.py, through
  *                 arcade-decomp's decompiler) reads, writes and calls: the memories by address, the console's
  *                 bus, the pointers within a page, the runtime's effects and the core's helpers
- *    Version:     0.1.0
+ *    Version:     0.2.0
  *    Created:     29-11-2026
- *    Modified:    29-11-2026
+ *    Modified:    10-12-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -15,7 +15,9 @@
  *    AS and AT read a part of a variable as its own width: AS16(x) its first two bytes, AT8(x, 1) its second. The cartridge's and the BIOS's data are the
  *    game's assets, loaded as it starts (ngp_game_load_data): a table by its name, any other place by its address
  *    through the index of the pieces (DATA8..., data_at); the cartridge's save area is the board's, read over its
- *    bus. Neither a cartridge nor a BIOS dump is read. Every other address (the TMP95C061's registers,
+ *    bus. Neither a cartridge nor a BIOS dump is read; the BIOS's four tables the program reads (the system calls'
+ *    routines, the interrupts' vectors, the levels' registers, a system call's return) are the game's C, by names
+ *    (ngp_code_tables), and the assets have nothing of the BIOS's space. Every other address (the TMP95C061's registers,
  *    the board's I/O, the Z80's RAM, the K2GE, an address the code works out) goes over the board's bus,
  *    ngp_read8 and ngp_write8, a word or a long a byte at a time, the lowest address first, as MAME's 8-bit space
  *    splits them: those reads and writes do things. LINKED, PAGE_ADD and IN_PAGE are the original's pointers
@@ -103,6 +105,24 @@ typedef struct
 
 extern const game_table game_tables[];
 extern const size_t game_table_count;
+
+/* The BIOS's tables the program reads after the BIOS hands over to it (BiosCallTable, BiosVectors, BiosIntLvRegs,
+   SysCallRetAddr): the game's table.c defines each one as an array of C values, every element a name (a routine's
+   NAME_ADDRESS, a register's name, a variable's NAME_ADDRESS), as wide as the BIOS has it. data_at (so DATA8..32 and
+   TABLE8..32) and the board's reads of the BIOS's space serve a byte inside one of them from it, little-endian, built
+   once; every other byte of the BIOS's space is no program's data. 'size' is the width of an element in bytes (1, 2 or
+   4), 'values' the array of that many bits' integers. A game that has none defines none (a weak default of 0) */
+typedef struct
+{
+	const char *name;
+	uint32_t address;                            /* where the BIOS has it */
+	unsigned size;
+	size_t count;
+	const void *values;
+} ngp_code_table;
+
+extern const ngp_code_table ngp_code_tables[];
+extern const size_t ngp_code_table_count;
 
 /* (the table's address by its name: NAME itself is a macro over the copy) */
 #define TABLE8(table, offset)  data8(table##_ADDRESS + (uint32_t)(offset))

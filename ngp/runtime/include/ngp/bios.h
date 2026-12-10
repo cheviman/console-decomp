@@ -2,9 +2,9 @@
  *    Name:        bios.h
  *    Description: the Neo Geo Pocket Color BIOS's boot in C: the console as the BIOS leaves it when it starts the
  *                 cartridge (the hand-over)
- *    Version:     0.1.0
+ *    Version:     0.2.0
  *    Created:     27-11-2026
- *    Modified:    27-11-2026
+ *    Modified:    10-12-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -63,10 +63,14 @@ typedef struct ngp_boot_run
 	                                    matters) */
 } ngp_boot_run;
 
-/* Where the BIOS has the palette that its boot puts in 008380-0083FF, and its bytes: they are the BIOS's, so the
-   host takes them from its user's dump or from the assets made from it */
+/* The palette that the boot puts in 008380-0083FF, 8 times: the BIOS's first set of monochrome palettes, 8 colours
+   (12-bit, little-endian words 0FFF 0DDD 0BBB 0999 0777 0444 0333 0000, white to black) that the BIOS has at FF50B5
+   and its Bios_LoadPalSet copies there. The boot has them as constants (ngp_bios_mono_palette), so the host gives
+   nothing and needs no BIOS dump. ngpref --boot checks them against its dump's 16 bytes at
+   NGP_BIOS_MONO_PALETTE every time it runs the boot */
 #define NGP_BIOS_MONO_PALETTE      0xFF50B5u
 #define NGP_BIOS_MONO_PALETTE_SIZE 16u
+extern const uint8_t ngp_bios_mono_palette[NGP_BIOS_MONO_PALETTE_SIZE];
 
 /* What the boot takes from the host */
 typedef struct ngp_boot
@@ -79,7 +83,6 @@ typedef struct ngp_boot
 	uint8_t date[7];                 /* without 'restart': the bytes the BIOS writes at 091-097 for the date the
 	                                    user set (BCD year % 100, month, day, hour, minute, second, then 097:
 	                                    99 01 01 00 00 00 35 for 1999-01-01 00:00:00) */
-	const uint8_t *mono_palette;     /* the NGP_BIOS_MONO_PALETTE_SIZE bytes at NGP_BIOS_MONO_PALETTE */
 	ngp_boot_run run;                /* what ngp_bios_leave puts in the chips (ngp_bios_boot does not read it) */
 } ngp_boot;
 

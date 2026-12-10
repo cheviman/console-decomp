@@ -3,9 +3,9 @@
  *    Description: what a Neo Geo Pocket Color game's decompiled C calls (ngp/game.h): the waits, where the time
  *                 passes and the interrupts are taken; the SR's changes; the object loop's call and an object's
  *                 end; LDC's control registers; the faults
- *    Version:     0.1.0
+ *    Version:     0.2.0
  *    Created:     29-11-2026
- *    Modified:    29-11-2026
+ *    Modified:    10-12-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -21,7 +21,8 @@
  *    its name and of the pieces that follow it without a gap; an address the program works out or keeps is
  *    resolved through the index of the pieces (data_at); and the board serves the cartridge's and the BIOS's
  *    spaces from them, for the C's reads through the bus (hooks.data_at), with no dump plugged in. The save area
- *    and the flash's IDs stay the board's.
+ *    and the flash's IDs stay the board's. The BIOS's four tables the program reads are not the assets': the game's
+ *    table.c defines them (ngp_code_tables, by names), and a read inside one is served from them first.
  */
 
 #include "ngp/game.h"
@@ -109,10 +110,69 @@ static void run_handler(uint32_t vector, int level)
 
 static const uint8_t no_data = 0;
 
-/* The place of a byte of the cartridge's or the BIOS's space in the assets (the board's hooks.data_at) */
+/* The BIOS's tables the game defines (ngp_code_tables): the bytes of each, as the BIOS has them, built from its values
+   the first time a read is inside it. A game with none has the weak default of no table (or, with MSVC, the one the
+   linker puts in its place): the runtime's tests */
+#if defined(_MSC_VER)
+const ngp_code_table ngp_no_code_tables[1] = { { NULL, 0, 0, 0, NULL } };
+const size_t ngp_no_code_table_count = 0;
+#pragma comment(linker, "/alternatename:ngp_code_tables=ngp_no_code_tables")
+#pragma comment(linker, "/alternatename:ngp_code_table_count=ngp_no_code_table_count")
+#elif defined(__GNUC__)
+__attribute__((weak)) const ngp_code_table ngp_code_tables[1] = { { NULL, 0, 0, 0, NULL } };
+__attribute__((weak)) const size_t ngp_code_table_count = 0;
+#endif
+
+static uint8_t **code_bytes;
+
+/* The byte of a table of the game's code at an address of the BIOS's space, or NULL: none holds it */
+static const uint8_t *code_table_at(uint32_t address)
+{
+	for (size_t index = 0; index < ngp_code_table_count; index++)
+	{
+		const ngp_code_table *table = &ngp_code_tables[index];
+		const size_t length = (size_t)table->size * table->count;
+
+		if (address < table->address || address - table->address >= length)
+			continue;
+		if (!code_bytes)
+			code_bytes = calloc(ngp_code_table_count, sizeof(*code_bytes));
+		if (!code_bytes)
+			return NULL;
+		if (!code_bytes[index])
+		{
+			uint8_t *bytes = malloc(length);
+
+			if (!bytes || (table->size != 1 && table->size != 2 && table->size != 4))
+			{
+				free(bytes);
+				return NULL;
+			}
+			for (size_t element = 0; element < table->count; element++)
+			{
+				const uint32_t value = table->size == 4 ? ((const uint32_t *)table->values)[element]
+					: table->size == 2 ? ((const uint16_t *)table->values)[element] : ((const uint8_t *)table->values)[element];
+
+				for (unsigned byte = 0; byte < table->size; byte++)
+					bytes[element * table->size + byte] = (uint8_t)(value >> (8u * byte));
+			}
+			code_bytes[index] = bytes;
+		}
+		return code_bytes[index] + (address - table->address);
+	}
+	return NULL;
+}
+
+/* The place of a byte of the cartridge's or the BIOS's space in the assets (the board's hooks.data_at); the BIOS's
+   tables of the game's code first */
 static const uint8_t *assets_at(uint32_t address)
 {
-	return ngp_assets_data_at(address & 0xFFFFFFu);
+	const uint8_t *found;
+
+	address &= 0xFFFFFFu;
+	if (address >= 0xFF0000u && (found = code_table_at(address)) != NULL)
+		return found;
+	return ngp_assets_data_at(address);
 }
 
 /* The program reads a byte the assets do not have: the run ends, with the function that started last in what is
@@ -148,6 +208,8 @@ const uint8_t *data_at(uint32_t address)
 		found = ngp_cartridge_place(address - 0x200000u);
 	else if (address >= 0x800000u && address < 0xA00000u)
 		found = ngp_cartridge_place(address - 0x800000u + 0x200000u);
+	else if (address >= 0xFF0000u && (found = code_table_at(address)) != NULL)
+		;
 	else
 		found = ngp_assets_data_at(address);
 	if (found)

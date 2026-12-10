@@ -1,15 +1,17 @@
 /**
  *    Name:        test_bios.c
- *    Description: checks that the BIOS's boot in C (ngp/bios.h) takes the palette at 008380-0083FF from the host
- *    Version:     0.1.0
+ *    Description: checks that the BIOS's boot in C (ngp/bios.h) writes its own palette at 008380-0083FF
+ *    Version:     0.2.0
  *    Created:     30-11-2026
- *    Modified:    30-11-2026
+ *    Modified:    10-12-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
- *    The palette here is made up. The boot must write it 8 times, each byte once. Then each of its 16 bytes is
- *    changed alone: the boot must make the same writes, but for that byte's 8, which must be the new value. A value
- *    that bios.c kept, or a byte taken from another place, fails.
+ *    The boot must write the constants of ngp_bios_mono_palette 8 times in 008380-0083FF, each address once. That
+ *    they are the BIOS's 16 bytes at FF50B5 is ngpref --boot's check, against its dump: this repository has them in
+ *    bios.c only. The host gives it nothing for them: ngp_boot is all zeros, and a second run with every other
+ *    field of it different (restart, ad_frames, language, date) must make the same writes there. A boot that took
+ *    its palette from anywhere but its constants fails.
  */
 #include "ngp/bios.h"
 
@@ -38,14 +40,19 @@ static void keep(uint32_t address, uint8_t data)
 	into->count++;
 }
 
-static void run(writes *made, int restart, const uint8_t *palette)
+static void run(writes *made, int restart, int others)
 {
 	ngp_boot boot;
 	ngp_boot_cpu cpu;
 
 	memset(&boot, 0, sizeof(boot));
 	boot.restart = restart;
-	boot.mono_palette = palette;
+	if (others)
+	{
+		boot.ad_frames = 0x1234u;
+		boot.language = 0x01;
+		memset(boot.date, 0x5A, sizeof(boot.date));
+	}
 	made->count = 0;
 	into = made;
 	ngp_bios_boot(&boot, 0x200040u, keep, &cpu);
@@ -53,58 +60,63 @@ static void run(writes *made, int restart, const uint8_t *palette)
 
 static void check(int restart)
 {
-	uint8_t palette[NGP_BIOS_MONO_PALETTE_SIZE], times[0x80];
-	unsigned index, changed;
+	unsigned index, others;
 
-	for (index = 0; index < sizeof(palette); index++)
-		palette[index] = (uint8_t)(0xA1u + index);
-	memset(times, 0, sizeof(times));
-	run(&first, restart, palette);
-	if (!first.count || first.count > MOST)
+	for (others = 0; others < 2; others++)
 	{
-		printf("FAILED: %u writes\n", first.count);
-		failures++;
-		return;
-	}
-	for (index = 0; index < first.count; index++)
-		if (first.address[index] >= 0x8380u && first.address[index] < 0x8400u)
+		uint8_t times[0x80];
+
+		memset(times, 0, sizeof(times));
+		run(&first, restart, (int)others);
+		if (!first.count || first.count > MOST)
 		{
-			times[first.address[index] - 0x8380u]++;
-			if (first.data[index] != palette[(first.address[index] - 0x8380u) % sizeof(palette)])
+			printf("FAILED: %u writes\n", first.count);
+			failures++;
+			return;
+		}
+		for (index = 0; index < first.count; index++)
+			if (first.address[index] >= 0x8380u && first.address[index] < 0x8400u)
 			{
-				printf("FAILED: %06X is not the host's byte\n", (unsigned)first.address[index]);
+				times[first.address[index] - 0x8380u]++;
+				if (first.data[index] != ngp_bios_mono_palette[(first.address[index] - 0x8380u) % NGP_BIOS_MONO_PALETTE_SIZE])
+				{
+					printf("FAILED: %06X is %02X, not the BIOS's byte\n", (unsigned)first.address[index],
+						first.data[index]);
+					failures++;
+				}
+			}
+		for (index = 0; index < sizeof(times); index++)
+			if (times[index] != 1)
+			{
+				printf("FAILED: %06X is written %u times\n", 0x8380u + index, times[index]);
+				failures++;
+			}
+		if (others)
+		{
+			/* Nothing of the host's reaches the palette: the writes there are the same as with all of it zero */
+			unsigned same = 1, a = 0, b = 0, seen = 0;
+
+			run(&second, restart, 0);
+			for (;;)
+			{
+				while (a < first.count && !(first.address[a] >= 0x8380u && first.address[a] < 0x8400u))
+					a++;
+				while (b < second.count && !(second.address[b] >= 0x8380u && second.address[b] < 0x8400u))
+					b++;
+				if (a >= first.count || b >= second.count)
+					break;
+				if (first.address[a] != second.address[b] || first.data[a] != second.data[b])
+					same = 0;
+				a++;
+				b++;
+				seen++;
+			}
+			if (seen != sizeof(times) || a < first.count || b < second.count || !same)
+			{
+				printf("FAILED: the palette's writes change with what the host gives\n");
 				failures++;
 			}
 		}
-	for (index = 0; index < sizeof(times); index++)
-		if (times[index] != 1)
-		{
-			printf("FAILED: %06X is written %u times\n", 0x8380u + index, times[index]);
-			failures++;
-		}
-
-	for (changed = 0; changed < sizeof(palette); changed++)
-	{
-		unsigned different = 0;
-
-		palette[changed] ^= 0xFF;
-		run(&second, restart, palette);
-		for (index = 0; second.count == first.count && index < first.count; index++)
-		{
-			const uint32_t address = first.address[index];
-			const int its = address >= 0x8380u && address < 0x8400u && (address - 0x8380u) % sizeof(palette) == changed;
-
-			if (second.address[index] != address || (second.data[index] != first.data[index]) != its
-				|| (its && second.data[index] != palette[changed]))
-				break;
-			different += (unsigned)its;
-		}
-		if (second.count != first.count || index != first.count || different != 8)
-		{
-			printf("FAILED: with byte %u changed, the writes are not the same but for its 8\n", changed);
-			failures++;
-		}
-		palette[changed] ^= 0xFF;
 	}
 }
 
@@ -117,6 +129,6 @@ int main(void)
 		printf("test_bios: %d failed\n", failures);
 		return 1;
 	}
-	printf("test_bios: the palette is the host's\n");
+	printf("test_bios: the palette is the boot's constants, 8 times\n");
 	return 0;
 }
