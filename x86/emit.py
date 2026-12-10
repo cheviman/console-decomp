@@ -63,6 +63,54 @@ def float_literal(bits):
             return sign + text + ("" if near == exact else "f")
     return None
 
+
+# symbols.h's u32 view of a float (NAME_BITS, NAME_BITS(i), STRUCT_field_BITS(record)[i]) at the start of an
+# access: the float's own accessor beside it is the same without _BITS
+FLOAT_BITS = re.compile(r"(\w+)_BITS(?=[(\[]|$)")
+FLOAT_READ = "\x01"    # marks a float slot an x87 load reads (X86Names.float_slot), taken out of the C written
+REGISTER_NAME = re.compile(r"(eax|ebx|ecx|edx|esi|edi|ebp)(_\d+)?")
+
+
+def closing(text, at):
+    """The position after the parenthesis or bracket that closes the one at 'at', or None."""
+    opening, depth = text[at], 0
+    for position in range(at, len(text)):
+        depth += (text[position] == opening) - (text[position] == {"(": ")", "[": "]"}[opening])
+        if not depth:
+            return position + 1
+    return None
+
+
+def float_view(text):
+    """The C of the float whose bits the access 'text' is (an f32 symbols.txt names, by its u32 view), or None
+    where it is something else."""
+    found = FLOAT_BITS.match(text)
+    if found is None:
+        return None
+    rest, position = text[found.end():], 0
+    for opening in "([":
+        if position is not None and rest[position:position + 1] == opening:
+            position = closing(rest, position)
+    return found.group(1) + rest if position == len(rest) else None
+
+
+def shared_words(names):
+    """The words the snake_case 'names' all end with, else the ones they all start with; None for none."""
+    words = [name.split("_") for name in names]
+    for step in (-1, 1):
+        count = 0
+        while words and all(len(each) > count for each in words) and len({each[::step][count] for each in words}) == 1:
+            count += 1
+        if count:
+            return "_".join(words[0][-count:] if step < 0 else words[0][:count])
+    return None
+
+
+def memory_word(text):
+    """True if 'text' is one MEM32(address) and nothing more."""
+    return text.startswith("MEM32(") and closing(text, 5) == len(text)
+
+
 def snake_case(name):
     """A structure's name as a local's: AIState -> ai_state, EntityAI -> entity_ai, vcPhysiqueManager ->
     vc_physique_manager, XINPUT_STATE -> xinput_state."""
@@ -439,6 +487,12 @@ class X86Names(emit.Names):
     def link(self, load):
         return False
 
+    def float_slot(self, node):
+        writer = self.writer
+        if writer.float_names and node.offset < 0 and writer.slot_name(node) in writer.float_names:
+            return writer.slot_name(node) + FLOAT_READ
+        return super().float_slot(node)
+
     def memory(self, load):
         found = super().memory(load)
         if found is not None:
@@ -477,6 +531,11 @@ class X86Printer(emit.Printer):
             place = self.writer.struct_float(id(node.args[0])) or                 guest.float_place(node.args[0].address, self.writer.exact)
             if place is not None:
                 return cprint.Value(f"(double){place}", cprint.UNARY, True, "f64")
+        if isinstance(node, ir.Op) and node.name == "f.from32" and isinstance(node.args[0], ir.Reg) \
+                and self.writer.float_names:
+            name = self.writer.register_read(node.args[0])[0]
+            if name in self.writer.float_names:
+                return cprint.Value(f"(double){name}", cprint.UNARY, True, "f64")
         if isinstance(node, ir.Op) and node.name == "f.const32" and isinstance(node.args[0], ir.Const):
             # a float of the program's constants, or of fld1 and fldz: its literal
             literal = float_literal(node.args[0].value & 0xFFFFFFFF)
@@ -494,9 +553,384 @@ class X86Printer(emit.Printer):
 
 
 class X86Writer(emit.FunctionWriter):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, float_webs=frozenset(), float_slot_names=frozenset(), **kwargs):
+        # with emitter.float_fields: the variables declared as floats, since all they do is move floats
+        # (decompile.py tries the ones float_candidates finds and takes out float_rejects), and what it leaves
+        self.float_names = frozenset()
+        self.float_lines = set()            # the lines written as a move of a float
+        self.float_undeclared = set()       # float_names the function declares otherwise
+        self.float_of_web = {}              # a float variable's name -> the webs it is
+        self.integer_locals = set()         # the variables it declares as integers, by their names as written
         super().__init__(*args, **kwargs)
         self.printer = X86Printer(self)
+        if float_webs or float_slot_names:
+            self.name_float_webs(float_webs)
+            self.float_names = frozenset(self.float_of_web) | float_slot_names
+
+    def write(self):
+        return super().write().replace(FLOAT_READ, "")
+
+    # ---- floats moved as floats (emitter.float_fields) ----
+
+    @staticmethod
+    def whole(value):
+        """'value' without the 32-bit wrappers that leave its bits as they are."""
+        while isinstance(value, ir.Op) and value.name in ("trunc", "fits", "zext") and value.args[0].bits == 32:
+            value = value.args[0]
+        return value
+
+    def web_table(self):
+        """({web: its definitions}, {definition: [(statement or block end that reads it, the Reg node, or None
+        for a call's or an end's implicit read)]}, the ids of the Reg nodes an x87 load reads)."""
+        if not hasattr(self, "_web_table"):
+            members, readers, loaded = {}, {}, set()
+            for item in list(self.vars.webs.parent):
+                members.setdefault(self.vars.webs.find(item), []).append(item)
+            for block in self.function.blocks.values():
+                for statement in block.statements + [block.end]:
+                    for expression in ir.statement_expressions(statement):
+                        for node in ir.walk(expression):
+                            if isinstance(node, ir.Reg):
+                                for definition in self.vars.uses.get(id(node), ()):
+                                    readers.setdefault(definition, []).append((statement, node))
+                            elif isinstance(node, ir.Op) and node.name == "f.from32" \
+                                    and isinstance(node.args[0], ir.Reg):
+                                loaded.add(id(node.args[0]))
+            for definitions in self.vars.implicit.values():
+                for definition in definitions:
+                    readers.setdefault(definition, []).append((None, None))
+            self._web_table = members, readers, loaded
+        return self._web_table
+
+    def set_by(self, definition):
+        """The SetReg that is the definition, a whole write of its register; None for any other (a call's, an
+        entry's, a partial write)."""
+        statement = self.vars.statement_of(definition[1]) if definition[0] == "def" else None
+        if isinstance(statement, ir.SetReg) and statement.index == definition[2] \
+                and not emit.partial_keeps(statement) \
+                and not (statement.index in self.context and statement.index not in self.scratch_context):
+            return statement
+        return None
+
+    def at(self, statement, find, *args):
+        """find(*args) with 'statement' as the one being written (its registers' variables)."""
+        saved, self.current = self.current, statement
+        try:
+            return find(*args)
+        finally:
+            self.current = saved
+
+    def stored_view(self, statement):
+        """The float field a 32-bit store writes, or None."""
+        if not isinstance(statement, ir.Store) or statement.bits != 32:
+            return None
+        return float_view(self.at(statement, self.float_target, statement))
+
+    def constant_read(self, node):
+        """The bits the register 'node' reads where every definition that reaches it sets that one constant."""
+        found = set()
+        for definition in self.vars.uses.get(id(node), ()):
+            statement = self.set_by(definition)
+            value = self.whole(statement.value) if statement is not None else None
+            if not isinstance(value, ir.Const):
+                return None
+            found.add(value.value & 0xFFFFFFFF)
+        return found.pop() if len(found) == 1 else None
+
+    def constant_float(self, bits):
+        """C's literal for the float of 'bits', or None for what is no float someone wrote (a denormal: a small
+        number; a NaN or an infinity)."""
+        return float_literal(bits) if bits & 0x7F800000 or not bits & 0x7FFFFFFF else None
+
+    def given_up(self, statement):
+        """True for a register set to a constant that only stores into float fields read: each writes the
+        constant itself (float_source), and the register's write is nothing."""
+        definition = self.vars.defined.get((id(statement), statement.index))
+        value = self.whole(statement.value)
+        if definition is None or not isinstance(value, ir.Const) or self.set_by(definition) is not statement \
+                or self.constant_float(value.value & 0xFFFFFFFF) is None:
+            return False
+        readers = self.web_table()[1].get(definition, ())
+        return bool(readers) and all(
+            node is not None and isinstance(reader, ir.Store) and self.whole(reader.value) is node
+            and self.stored_view(reader) is not None and self.constant_read(node) is not None
+            for reader, node in readers)
+
+    def float_source(self, value, into_float):
+        """C for 'value' as a float where C moves it as one: a float field or variable symbols.txt names, a
+        variable of float_names, a float slot, and, into a float ('into_float'), a constant, a word of memory
+        with no name and a float worked out (f.bits32); None for anything else."""
+        value = self.whole(value)
+        if value.bits != 32:
+            return None
+        if isinstance(value, ir.Reg):
+            if value.index in self.context and value.index not in self.scratch_context:
+                return None
+            if into_float:
+                bits = self.constant_read(value)
+                if bits is not None and self.constant_float(bits) is not None:
+                    return self.constant_float(bits)
+            name = self.register_read(value)[0]
+            return name if name in self.float_names else None
+        if isinstance(value, ir.Stack):
+            if value.offset >= 0:
+                return None
+            name = self.slot_name(value)
+            return name if value.offset in self.float_slots() else None
+        if isinstance(value, ir.Load):
+            text = self.exact(value)
+            view = float_view(text)
+            if view is not None:
+                return view
+            return "MEMF" + text[5:] if into_float and memory_word(text) else None
+        if into_float and isinstance(value, ir.Const):
+            return self.constant_float(value.value & 0xFFFFFFFF)
+        if into_float and isinstance(value, ir.Op) and value.name == "f.bits32":
+            return self.expr(ir.op("f.round32", (value.args[0],), 64))
+        return None
+
+    def float_target(self, statement):
+        """The C a 32-bit store writes to, as statement() names it."""
+        target = self.memory(statement.address, statement.bits, id(statement))
+        if target is not None and target[2]:
+            return target[0]
+        guest = getattr(self.emitter, "guest", None)
+        if guest is not None:
+            if isinstance(statement.address, ir.Const):
+                named = guest.place(statement.address.value & 0xFFFFFFFF, 32)
+                if named is not None:
+                    return named[0]
+            element = guest.element(statement.address, 32, self.exact)
+            if element is not None:
+                return element[0]
+        return f"MEM32({self.exact(statement.address)})"
+
+    def float_statement(self, statement):
+        """The lines of a statement that moves a float (into a float field, from one into memory, to or from a
+        variable of float_names) as C moves a float, noted in float_lines; None for any other statement."""
+        if isinstance(statement, ir.SetReg) and self.given_up(statement):
+            return []
+        lines = self.float_move(statement)
+        if lines is not None:
+            self.float_lines.update(lines)
+        elif isinstance(statement, ir.SetStack) and statement.offset < 0 and statement.bits == 32 \
+                and self.float_names and self.slot_name(ir.Stack(statement.offset, 32)) in self.float_names:
+            # (a slot tried as a float takes something else: float_rejects takes it out again)
+            lines = [f"{self.slot_name(ir.Stack(statement.offset, 32))} = {self.stored(statement.value, 32)};"]
+        return lines
+
+    def float_move(self, statement):
+        if isinstance(statement, ir.Store):
+            if statement.bits != 32:
+                return None
+            target = self.float_target(statement)
+            view = float_view(target)
+            if view is None and not memory_word(target):
+                return None
+            source = self.float_source(statement.value, view is not None)
+            if source is None:
+                return None
+            return [f"{view or 'MEMF' + target[5:]} = {source};"]
+        if not self.float_names:
+            return None
+        if isinstance(statement, ir.SetReg):
+            if statement.index in self.context and statement.index not in self.scratch_context:
+                return None
+            name = self.register_set(statement.index)
+            if name not in self.float_names or emit.partial_keeps(statement):
+                return None
+        elif isinstance(statement, ir.SetStack) and statement.offset < 0 and statement.bits == 32:
+            name = self.slot_name(ir.Stack(statement.offset, statement.bits))
+            if name not in self.float_names:
+                return None
+        else:
+            return None
+        source = self.float_source(statement.value, True)
+        return None if source is None else [f"{name} = {source};"]
+
+    def float_web_candidates(self):
+        """The webs whose every register write sets what a float variable can hold (a word of memory, a
+        constant, a float worked out, a slot, another such web) and whose every read in an expression moves it
+        on as a float (into memory or a slot, into another such web, into the x87), with a float field among
+        the ones their copies join. What a call or an end of the function does with it is left to
+        float_rejects, which sees what is written: a register handed through a call is mostly not written."""
+        members, readers, loaded = self.web_table()
+        copies, named, found = {}, set(), {}
+        for root, items in members.items():
+            linked, ok, sets = set(), True, 0
+            for item in items:
+                statement = self.set_by(item)
+                if statement is None:
+                    continue    # a call's result, the entry's value: float_rejects sees what is written
+                if self.given_up(statement):
+                    ok = False
+                    break
+                sets += 1
+                value = self.whole(statement.value)
+                if value.bits != 32:
+                    ok = False
+                    break
+                if isinstance(value, ir.Reg):
+                    sources = self.vars.uses.get(id(value))
+                    if not sources:
+                        ok = False
+                        break
+                    linked |= {self.vars.webs.find(source) for source in sources}
+                elif isinstance(value, ir.Load):
+                    if float_view(self.at(statement, self.exact, value)) is not None:
+                        named.add(root)
+                elif isinstance(value, ir.Const):
+                    ok = self.constant_float(value.value & 0xFFFFFFFF) is not None
+                elif not (isinstance(value, ir.Stack) or isinstance(value, ir.Op) and value.name == "f.bits32"):
+                    ok = False
+                for reader, node in readers.get(item, ()) if ok else ():
+                    if node is None or id(node) in loaded:
+                        continue
+                    elif isinstance(reader, (ir.Store, ir.SetStack, ir.SetReg)) and self.whole(reader.value) is node \
+                            and reader.value.bits == 32:
+                        if isinstance(reader, ir.SetReg):
+                            definition = self.vars.defined.get((id(reader), reader.index))
+                            if definition is None:
+                                ok = False
+                            else:
+                                linked.add(self.vars.webs.find(definition))
+                        elif self.stored_view(reader) is not None:
+                            named.add(root)
+                    else:
+                        ok = False
+                    if not ok:
+                        break
+                if not ok:
+                    break
+            if ok and sets:
+                found[root] = items
+                copies[root] = linked - {root}
+        # without the ones copied from or to a web that is not one
+        while True:
+            lost = {root for root in found if not copies[root] <= found.keys()
+                    or any(root in copies[other] and other not in found for other in copies)}
+            if not lost:
+                break
+            for root in lost:
+                del found[root]
+        # with a float field in one of the webs the copies join
+        floating = set(named & found.keys())
+        while True:
+            more = {root for root in found if root not in floating
+                    and (copies[root] & floating or any(root in copies[other] for other in floating))}
+            if not more:
+                return frozenset(floating)
+            floating |= more
+
+    def name_float_webs(self, webs):
+        """Each of 'webs' a variable that holds floats only: its own name where every web of that name is one of
+        them and it is no register's, else one for its register by the float field it moves."""
+        members = self.web_table()[0]
+        shared = {}
+        for root, name in self.vars.names.items():
+            shared.setdefault(name, set()).add(root)
+        made = {}
+        for root in sorted(webs, key=lambda web: self.vars.first_position(members[web])):
+            name = self.vars.names.get(root)
+            if name is None:
+                continue
+            if not shared[name] <= webs or REGISTER_NAME.fullmatch(name):
+                register = root[2] if root[0] == "def" else root[1]
+                base = self.float_base(members[root])
+                if (register, base) not in made:
+                    made[register, base] = self.vars.unused(base)
+                name = made[register, base]
+                self.vars.names[root] = name
+                self.widths[name] = 32
+            self.vars.widths[root] = 32
+            self.float_of_web.setdefault(name, set()).add(root)
+
+    def float_base(self, items):
+        """The name a float variable takes, after the float fields it moves: the one its readers write, else
+        the one its definitions read; where they move several, the words those share ('x' for min_x and max_x),
+        else 'value'."""
+        readers = self.web_table()[1]
+        written, read = set(), set()
+        for item in items:
+            statement = self.set_by(item)
+            value = self.whole(statement.value) if statement is not None else None
+            if isinstance(value, ir.Load):
+                read.add(self.field_word(float_view(self.at(statement, self.exact, value))))
+            written |= {self.field_word(self.stored_view(reader))
+                        for reader, node in readers.get(item, ()) if node is not None}
+        written.discard(None)
+        read.discard(None)
+        found = min(written) if len(written) == 1 else min(read) if len(read) == 1 else shared_words(written | read)
+        return (found and self.emitter.local_name(found)) or "value"
+
+    def field_word(self, view):
+        """The field or variable a float accessor names, as a local is named after it, without "saved_" (the
+        local holds the value, and saved_x is how the registers kept on the stack are named); None for None."""
+        if view is None:
+            return None
+        accessor = re.match(r"\w+", view).group(0)
+        structs = [name for name in self.emitter.guest.structs if accessor.startswith(name + "_")]
+        word = accessor[len(max(structs, key=len)) + 1:] if structs else snake_case(accessor)
+        return word.removeprefix("saved_")
+
+    def printed(self, statement):
+        # a float variable's value never goes into a call: the call would convert the float to an integer
+        planned = self.inline_plan.get(id(statement))
+        if planned is not None and self.float_names \
+                and self.vars.def_name(statement, planned[1]) in self.float_names:
+            return [line for line in self.statement(statement) if not emit.SELF_ASSIGNMENT.fullmatch(line)]
+        return super().printed(statement)
+
+    def float_slots(self):
+        found = super().float_slots()
+        if self.float_names:
+            found = found | {offset for offset, name in self.slots.items()
+                             if name in self.float_names and self.slot_widths.get(offset) == 32}
+        return found
+
+    def float_kinds(self):
+        kinds = super().float_kinds()
+        if self.float_names:
+            slots = set(self.slots.values())    # (declared with the float slots)
+            kinds = {**kinds, **{name: "f32" for name in self.float_names if name not in slots}}
+        return kinds
+
+    def declarations(self, words):
+        lines = super().declarations(words)
+        self.integer_locals = {name for line in lines if line.startswith("uint32_t ")
+                               for name in re.findall(r"(\w+) = 0\b", line)}
+        floating = {name for line in lines if line.startswith("float ") for name in re.findall(r"(\w+) = 0\b", line)}
+        self.float_undeclared = {name for name in self.float_names if name in words and name not in floating}
+        return lines
+
+    def float_candidates(self):
+        """(webs, slots) to try as floats, for the function written already: float_web_candidates, and the
+        integer slots that take a float field's value or give theirs to one."""
+        names = set()
+        for line in (line.strip() for line in self.written):
+            load = re.fullmatch(r"(\w+) = (.+);", line)
+            if load is not None and float_view(load.group(2)) is not None:
+                names.add(load.group(1))
+            store = re.fullmatch(r"(.+?) = (\w+);", line)
+            if store is not None and float_view(store.group(1)) is not None:
+                names.add(store.group(2))
+        return self.float_web_candidates(), frozenset(names & set(self.slots.values()) & self.integer_locals)
+
+    def float_rejects(self):
+        """The float_names the function (written already) cannot hold as floats: one it mentions anywhere but
+        as what a float move moves or takes it, an x87 load apart, or one it declares otherwise."""
+        rejected = set(self.float_undeclared)
+        for line in self.written:
+            text = line.strip()
+            sides = text.removesuffix(";").split(" = ", 1) if text in self.float_lines else [text]
+            for name in self.float_names - rejected:
+                for side in sides:
+                    if side == name and len(sides) == 2:
+                        continue
+                    loaded = re.sub(rf"\(double\){name}(?!\w)", " ", side)
+                    if re.search(rf"(?<![\w.>]){name}(?![\w{FLOAT_READ}])", loaded):
+                        rejected.add(name)
+        return rejected
 
     def struct_record(self, key):
         """(structure, C of the record's guest address, offset in it) for an access through a pointer to the
@@ -876,6 +1310,11 @@ class X86Writer(emit.FunctionWriter):
         return lines
 
     def statement(self, statement):
+        if getattr(self.emitter, "float_fields", False):
+            self.current = statement    # (the registers it reads and sets are named by its webs)
+            lines = self.float_statement(statement)
+            if lines is not None:
+                return lines
         if isinstance(statement, ir.Store) and isinstance(statement.value, ir.Op) \
                 and statement.value.name in ("f.bits32", "f.bits64"):
             guest = getattr(self.emitter, "guest", None)
@@ -928,6 +1367,8 @@ class X86Emitter(emit.Emitter):
         self.direct = {}            # target -> (NAME, arguments, "int", "void" or "float") of a function written by
                                     # hand a call is made to as C (direct_call, decompile.py)
         self.direct_used = {}       # function -> the names of those it calls as C (the headers its file needs)
+        self.float_fields = False   # a float symbols.txt names moves as a float, through variables declared so
+                                    # (X86Writer.float_statement; decompile.py)
         self.guest = None           # the game's memory by name (GuestNames, decompile.py)
         self.typed_local_names = False  # a local named by the structure it points at or the field it is read
                                     # from, through the typing's notes (X86Writer.local_hint); decompile.py
