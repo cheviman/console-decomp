@@ -568,9 +568,6 @@ class X86Writer(emit.FunctionWriter):
             self.name_float_webs(float_webs)
             self.float_names = frozenset(self.float_of_web) | float_slot_names
 
-    def write(self):
-        return super().write().replace(FLOAT_READ, "")
-
     # ---- floats moved as floats (emitter.float_fields) ----
 
     @staticmethod
@@ -934,7 +931,9 @@ class X86Writer(emit.FunctionWriter):
         return rejected
 
     def write(self):
-        return frame_view.typed(super().write())
+        # the marks of the float reads out (float_rejects looks at them in self.written, which keeps them),
+        # then the guest frame as typed members
+        return frame_view.typed(super().write().replace(FLOAT_READ, ""))
 
     def struct_record(self, key):
         """(structure, C of the record's guest address, offset in it) for an access through a pointer to the
