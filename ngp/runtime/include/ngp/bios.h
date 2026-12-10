@@ -25,16 +25,43 @@
  *    colour mode behind its lock at 87F0): the board's ngp_write8 for a game, which reaches the chips as the
  *    BIOS's writes did. It leaves out the BIOS's writes to the sound side's ports (the T6W28's at A0 and A1 and
  *    the Z80's NMI at BA), whose effect is the sound chips' state, not a byte the program reads. What depends
- *    on how long the BIOS ran, and on what the user chose, the host gives.
+ *    on how long the BIOS ran, and on what the user chose, the host gives (ngp_boot): some of it the boot writes
+ *    (6C18, 6F87, the date), and the rest, no write of the boot's, is how the BIOS's run leaves the chips
+ *    (ngp_boot_run), which ngp_bios_leave puts in them after the boot. A host that runs the real BIOS and puts
+ *    only the boot's writes in place of its writes (ngpref --boot) has the chips as it left them.
  */
 #ifndef NGP_BIOS_H
 #define NGP_BIOS_H
+
+#include "ngp/machine.h"
+#include "ngp/t6w28.h"
+#include "ngp/tmp95c061.h"
 
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* How the BIOS's run leaves the console at the hand-over, which its writes do not say: how long it ran, what its
+   8-bit timers' flip-flops and the T6W28 were doing. A host gives what it measured there (ngpref's chips at the
+   hand-over, for the cartridge and the path) */
+typedef struct ngp_boot_run
+{
+	uint64_t time;                   /* the hand-over, in master clocks from power on: where the beam is says
+	                                    whether it is in VBLANK (the K2GE's status, INT4) */
+	uint64_t next_second;            /* when the real-time clock's next second comes, likewise */
+	ngp_clock clock;                 /* the real-time clock then (with 'restart'; else the date set below) */
+	uint32_t timer_pre;              /* the TMP95C061's prescaler, which says when its timers and the Z80's IRQ
+	                                    (timer 3, TO3) step */
+	uint8_t to1, to3;                /* its outputs TO1 and TO3 (TO3 on port A too) */
+	uint8_t timer3_request;          /* 1: timer 3's interrupt requested and not taken (its level is 0) */
+	ngp_t6w28 t6w28;                 /* the T6W28 as the BIOS's Z80 driver leaves it: a game's driver may not write
+	                                    all of it before it sounds, and a voice with no volume goes on counting */
+	uint64_t t6w28_samples;          /* the samples it had made then, from time 0, when its stream was last brought
+	                                    up to date: its next run starts there (ngp/t6w28.h: where the runs start
+	                                    matters) */
+} ngp_boot_run;
 
 /* What the boot takes from the host */
 typedef struct ngp_boot
@@ -47,6 +74,7 @@ typedef struct ngp_boot
 	uint8_t date[7];                 /* without 'restart': the bytes the BIOS writes at 091-097 for the date the
 	                                    user set (BCD year % 100, month, day, hour, minute, second, then 097:
 	                                    99 01 01 00 00 00 35 for 1999-01-01 00:00:00) */
+	ngp_boot_run run;                /* what ngp_bios_leave puts in the chips (ngp_bios_boot does not read it) */
 } ngp_boot;
 
 /* The CPU's registers as the BIOS leaves them, for the host to start the program with */
@@ -65,6 +93,12 @@ typedef struct ngp_boot_cpu
    the writes through 'write', and the CPU's registers in 'cpu' */
 void ngp_bios_boot(const ngp_boot *boot, uint32_t entry, void (*write)(uint32_t address, uint8_t data),
 	ngp_boot_cpu *cpu);
+
+/* After ngp_bios_boot, through the board and with its writes in the chips: the rest of what the BIOS's run leaves
+   (boot->run), put in the TMP95C061's devices 'chip' (with the micro DMA's registers of 'cpu'), in the K2GE's
+   16 KB 'k2ge' and in the board (the clock, port A's TO3). The time and the T6W28 are the host's to start its
+   console and its sound side with (run.time, run.next_second, run.t6w28, run.t6w28_samples) */
+void ngp_bios_leave(const ngp_boot *boot, const ngp_boot_cpu *cpu, ngp_tmp95c061 *chip, uint8_t *k2ge);
 
 #ifdef __cplusplus
 }

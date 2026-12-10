@@ -150,3 +150,17 @@ if(NGP_TRANSLATED)
 		target_compile_options(ngpref_translated PRIVATE ${NGP_MSVC_WARNINGS})
 	endif()
 endif()
+
+# ngpref_decompiled: ngpref with --run-decompiled, the game's decompiled C run from the hand-over on
+# (decompiled.hxx); the game names the library that holds it in NGP_DECOMPILED. It takes the translation's
+# --runtime-board too (NGP_TRANSLATED), but not its function form (functions.hxx), whose runtime's names are the
+# decompiled C's
+if(NGP_DECOMPILED AND NGP_TRANSLATED)
+	add_executable(ngpref_decompiled ${NGP_REFERENCE}/ngpref.cpp)
+	target_compile_definitions(ngpref_decompiled PRIVATE NGP_TRANSLATED=1 NGP_DECOMPILED=1)
+	target_link_libraries(ngpref_decompiled PRIVATE ngp_tlcs900_reference ngp_sound_reference ngp_video_reference
+		${NGP_DECOMPILED} ngp_game ngp_runtime ${NGP_GAME_DATA} ${NGP_TRANSLATED})
+	if(MSVC)
+		target_compile_options(ngpref_decompiled PRIVATE ${NGP_MSVC_WARNINGS})
+	endif()
+endif()

@@ -4,7 +4,7 @@
 Name:        translate.py
 Description: the 1:1 translator of a TLCS-900/H program into C: each instruction its C, MAME's decode worked
              out from its bytes (tlcs900/stage.py) and MAME's operation called (ngp/runtime/src/tlcs900.c)
-Version:     0.1.0
+Version:     0.2.0
 Created:     28-11-2026
 Modified:    28-11-2026
 Author:      Sebastian Toyos
@@ -16,6 +16,10 @@ the CPU c: the same registers, flags, cycles and bus accesses as MAME's core giv
 --check-translated checks an instruction at a time (ngp/reference/translated.hxx). This is the scaffold's first
 step: an instruction at a time on MAME's state; the functions, their flow as C and the board's frames around them
 come next (docs/plan.md of the game). What it writes is the game's code: nothing of it may be redistributed.
+
+An overlay is code that a program copies into RAM and runs there; translate() writes a file for each overlay,
+with a switch on the RAM address where the instruction sits, and ngp_translated_step tries the overlays before
+the program's files, so that code in RAM is run where the RAM holds the bytes it was translated from.
 """
 import bisect
 from pathlib import Path
@@ -32,9 +36,10 @@ HEADER = """/*
 """
 
 
-def translate(read_byte, instructions, out, title, comments=None):
-	"""Write out/translated_NN.c and out/translated.c for 'instructions' ({address: length}); return
-	(the number translated, [(address, what went wrong)])."""
+def translate(read_byte, instructions, out, title, comments=None, overlays=()):
+	"""Write out/translated_NN.c and out/translated.c for 'instructions' ({address: length}), and for each
+	overlay in 'overlays' a file out/translated_<name>.c; return (the number translated, counting the overlays'
+	instructions too, [(address, what went wrong)])."""
 	tables = load_tables()
 	comments = comments or {}
 	out = Path(out)
@@ -63,13 +68,52 @@ def translate(read_byte, instructions, out, title, comments=None):
 		text += "".join(case for _, case in part)
 		text += "\tdefault:\n\t\treturn 0;\n\t}\n}\n"
 		(out / f"translated_{index:02d}.c").write_text(text, encoding="utf-8", newline="\n")
+	overlay_count = 0
+	for name, overlay_read_byte, overlay_instructions, overlay_comments in overlays:
+		overlay_comments = overlay_comments or {}
+		overlay_cases = []
+		for address in sorted(overlay_instructions):
+			try:
+				stage = Stage(overlay_read_byte, address, tables).run()
+			except (ValueError, IndexError) as error:
+				failures.append((address, str(error)))
+				continue
+			if stage.pc - address != overlay_instructions[address]:
+				failures.append((address, f"{stage.pc - address} bytes, the listing's {overlay_instructions[address]}"))
+				continue
+			comment = overlay_comments.get(address, stage.handler or "")
+			peek = " || ".join(
+				f"ngp_translated_peek(0x{address + offset:06X}) != 0x{overlay_read_byte(address + offset):02X}"
+				for offset in range(overlay_instructions[address])
+			)
+			body = "".join(f"\t\t{line}\n" for line in stage.lines)
+			overlay_cases.append(
+				f"\tcase 0x{address:06X}: /* {comment.replace('*/', '* /')} */\n"
+				f"\t\tif ({peek})\n\t\t\treturn 0;\n{body}\t\treturn 1;\n"
+			)
+		overlay_count += len(overlay_cases)
+		text = HEADER.format(title=title) + "\n"
+		text += "/* The host's read of a byte with no side effect (the RAM as the program left it). */\n"
+		text += "uint8_t ngp_translated_peek(uint32_t address);\n"
+		text += f"\nint ngp_translated_{name}(tlcs900_t *c)\n{{\n\tswitch (c->pc.d & 0xFFFFFF)\n\t{{\n"
+		text += "".join(overlay_cases)
+		text += "\tdefault:\n\t\treturn 0;\n\t}\n}\n"
+		(out / f"translated_{name}.c").write_text(text, encoding="utf-8", newline="\n")
 	text = HEADER.format(title=title) + "\n"
 	text += "".join(f"int ngp_translated_{index:02d}(tlcs900_t *c);\n" for _, index in starts)
+	for name, _, _, _ in overlays:
+		text += f"int ngp_translated_{name}(tlcs900_t *c);\n"
 	text += "\n/* The instruction at c->pc.d, run on c: 1, or 0 when that address has no translation */\n"
-	text += "int ngp_translated_step(tlcs900_t *c)\n{\n\tconst uint32_t pc = c->pc.d & 0xFFFFFF;\n"
+	text += "int ngp_translated_step(tlcs900_t *c)\n{\n"
+	if overlays:
+		text += "\tint r;\n"
+		text += "\t/* Code in RAM is tried overlay by overlay, and runs only where the RAM holds the bytes it was translated from. */\n"
+		for name, _, _, _ in overlays:
+			text += f"\tif ((r = ngp_translated_{name}(c)) != 0)\n\t\treturn r;\n"
+	text += "\tconst uint32_t pc = c->pc.d & 0xFFFFFF;\n"
 	for position in range(len(starts) - 1, -1, -1):
 		start, index = starts[position]
 		text += f"\tif (pc >= 0x{start:06X})\n\t\treturn ngp_translated_{index:02d}(c);\n"
 	text += "\treturn 0;\n}\n"
 	(out / "translated.c").write_text(text, encoding="utf-8", newline="\n")
-	return len(cases), failures
+	return len(cases) + overlay_count, failures

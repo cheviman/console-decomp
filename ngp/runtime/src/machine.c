@@ -3,7 +3,7 @@
  *    Description: the Neo Geo Pocket Color as the TMP95C061 sees it (ngp/machine.h)
  *    Version:     0.1.0
  *    Created:     27-11-2026
- *    Modified:    27-11-2026
+ *    Modified:    29-11-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -47,14 +47,29 @@ static int id_index(uint32_t o)
 
 /* A byte of the cartridge's space as the board keeps it, the ID bytes aside: the save area's in RAM, the
    cartridge's read in place, and 0 past the cartridge */
-static uint8_t stored_byte(uint32_t offset)
+static const uint8_t no_byte = 0;    /* past the cartridge: the space reads 0 */
+
+static const uint8_t *stored_place(uint32_t offset)
 {
 	const uint32_t base = ngp_board.save_base;
 
 	if (offset >= base && offset - base < NGP_SAVE_SIZE)
-		return ngp_board.save[offset - base];
-	if (offset < ngp_board.cartridge_size)
-		return ngp_board.cartridge[offset];
+		return &ngp_board.save[offset - base];
+	if (ngp_board.cartridge)
+		return offset < ngp_board.cartridge_size ? &ngp_board.cartridge[offset] : &no_byte;
+	/* (no dump in the slot: the game's assets, through the host) */
+	return ngp_board.hooks.data_at ? ngp_board.hooks.data_at(0x200000u + offset) : NULL;
+}
+
+static uint8_t stored_byte(uint32_t offset)
+{
+	const uint8_t *place = stored_place(offset);
+
+	if (place)
+		return *place;
+	ngp_board.data_missing++;
+	if (ngp_board.data_missing == 1)
+		ngp_board.first_missing = 0x200000u + offset;
 	return 0;
 }
 
@@ -375,12 +390,8 @@ static void flash_write(unsigned chip, uint32_t o, uint8_t data)
 				ngp_board.save[offset - base] &= data;
 			else
 			{
-				uint8_t current;
+				const uint8_t current = stored_byte(offset);
 
-				if (offset < ngp_board.cartridge_size)
-					current = ngp_board.cartridge[offset];
-				else
-					current = 0;
 				if ((current & data) != current)
 					ngp_board.flash_lost++;
 			}
@@ -418,6 +429,18 @@ uint8_t ngp_cartridge_byte(uint32_t offset)
 	if (idx >= 0)
 		return ngp_board.flash[chip].id_data[idx];
 	return stored_byte(offset);
+}
+
+/* Where that byte is: the flash's ID bytes, the save area, the dump's byte or, with no dump, the assets'; NULL
+   where the assets have none */
+const uint8_t *ngp_cartridge_place(uint32_t offset)
+{
+	uint32_t chip = offset >> 21;
+	int idx = id_index(offset & 0x1FFFFF);
+
+	if (idx >= 0)
+		return &ngp_board.flash[chip].id_data[idx];
+	return stored_place(offset);
 }
 
 /* ---- the TMP95C061's bus ---- */
@@ -459,8 +482,20 @@ uint8_t ngp_read8(uint32_t address)
 	}
 	if (address >= 0xFF0000)
 	{
+		const uint8_t *place;
+
+		if (ngp_board.hooks.data_read)
+			ngp_board.hooks.data_read(address);
 		if (ngp_board.bios)
 			return ngp_board.bios[address - 0xFF0000];
+		/* (no BIOS dump: the game's assets, through the host) */
+		if (!ngp_board.hooks.data_at)
+			return 0;
+		if ((place = ngp_board.hooks.data_at(address)) != NULL)
+			return *place;
+		ngp_board.data_missing++;
+		if (ngp_board.data_missing == 1)
+			ngp_board.first_missing = address;
 		return 0;
 	}
 	return 0;
@@ -501,12 +536,29 @@ void ngp_write8(uint32_t address, uint8_t data)
 
 /* ---- the cartridge in the slot, and power on ---- */
 
+/* MAME's machine_start takes what the chips' 16 ID bytes hold as the cartridge goes in (no read of the program's:
+   with no dump, one the assets have no byte for is 0 and is not counted in data_missing) */
+static void take_ids(void)
+{
+	unsigned chip, i;
+
+	for (chip = 0; chip < 2; chip++)
+	{
+		for (i = 0; i < 16; i++)
+		{
+			const uint8_t *place = stored_place(chip * NGP_CHIP_SIZE + id_places[i >> 2] + (i & 3));
+
+			ngp_board.flash[chip].org_data[i] = place ? *place : 0;
+			ngp_board.flash[chip].id_data[i] = ngp_board.flash[chip].org_data[i];
+		}
+	}
+}
+
 /* The cartridge goes in: the chips as MAME's load_ngp_cart sets them (Toshiba IDs by size, chip 1 for 4 MB),
-   the save area taken from the cartridge, and their 16 ID bytes as machine_start takes them */
+   the save area taken from the cartridge (erased with no dump), and their 16 ID bytes */
 void ngp_insert(const uint8_t *cartridge, uint32_t size, uint32_t save_base)
 {
 	uint32_t i;
-	unsigned chip;
 
 	ngp_board.cartridge = cartridge;
 	ngp_board.cartridge_size = size;
@@ -514,7 +566,9 @@ void ngp_insert(const uint8_t *cartridge, uint32_t size, uint32_t save_base)
 
 	for (i = 0; i < NGP_SAVE_SIZE; i++)
 	{
-		if (save_base + i < size)
+		if (!cartridge)
+			ngp_board.save[i] = 0xFF;
+		else if (save_base + i < size)
 			ngp_board.save[i] = cartridge[save_base + i];
 		else
 			ngp_board.save[i] = 0;
@@ -549,30 +603,33 @@ void ngp_insert(const uint8_t *cartridge, uint32_t size, uint32_t save_base)
 		ngp_board.flash[1].state = NGP_FLASH_READ;
 	}
 
-	/* MAME's machine_start takes what the 16 bytes hold as the cartridge goes in */
-	for (chip = 0; chip < 2; chip++)
-	{
-		for (i = 0; i < 16; i++)
-		{
-			uint32_t o = id_places[i >> 2] + (i & 3);
-			uint32_t offset = chip * NGP_CHIP_SIZE + o;
+	take_ids();
+}
 
-			ngp_board.flash[chip].org_data[i] = stored_byte(offset);
-			ngp_board.flash[chip].id_data[i] = ngp_board.flash[chip].org_data[i];
-		}
-	}
+/* The save area as a run left it, with the ID bytes it holds */
+void ngp_insert_save(const uint8_t *save)
+{
+	memcpy(ngp_board.save, save, NGP_SAVE_SIZE);
+	take_ids();
 }
 
 /* Power on: the RAM and the I/O cleared as a new console's, the flash chips reading, and TO3 low (MAME's
-   machine_reset); what the slot holds, the clock, the controls and the hooks stay */
+   machine_reset), the statistics from 0; what the slot holds, the clock, the controls and the hooks stay */
 void ngp_power_on(void)
 {
 	memset(ngp_board.main_ram, 0, sizeof ngp_board.main_ram);
 	memset(ngp_board.sound_ram, 0, sizeof ngp_board.sound_ram);
+#ifndef NGP_RAM_GUARD
+	memset(ngp_board.ram_end, 0, sizeof ngp_board.ram_end);
+#endif
 	memset(ngp_board.io, 0, sizeof ngp_board.io);
 	ngp_board.old_to3 = 0;
 	ngp_board.flash_writes = 0;
 	ngp_board.flash_lost = 0;
+	ngp_board.data_missing = 0;
+	ngp_board.first_missing = 0;
+	ngp_board.ram_outside = 0;
+	ngp_board.first_ram_outside = 0;
 
 	ngp_board.flash[0].state = NGP_FLASH_READ;
 	ngp_board.flash[0].command = 0;

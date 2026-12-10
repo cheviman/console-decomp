@@ -69,7 +69,9 @@ submodules), and says which console it is. Nothing here is a game's: no ROM, no 
     holds MAME 0.289's ngp.cpp, K1GE/K2GE and T6W28, as the description of the console. `ngpref_translated`
     (built when the game gives `NGP_TRANSLATED`, the library of its translated program) runs that program beside
     MAME's core an instruction at a time (`--check-translated`, `translated.hxx`): every register, the cycles and
-    every byte read and written, compared.
+    every byte read and written, compared; and alone from the hand-over on (`--run-translated`): MAME's
+    execute_run on the translation and the runtime's TMP95C061 devices, the rest of the console the reference's,
+    so that its hashes are compared with `ngpref`'s frame by frame.
   - `docs/hardware.md`: the console as MAME 0.289 describes it, every fact cited to its file and line.
 - `tlcs900/`: the Toshiba TLCS-900/H: MAME 0.289's core, its TMP95C061 and its disassembler (`mame/`), and the
   stand-in for MAME's emu.h they build on (`stub/`), unchanged but for one thing: the core's RDOP marks its
@@ -82,7 +84,15 @@ submodules), and says which console it is. Nothing here is a game's: no ROM, no 
   `tlcs900/test_disassembler.py` checks the structured fields MAME does not print. The translator's first step
   (`translate.py`): each instruction its C, MAME's decode worked out from its bytes at translate time
   (`stage.py`, from 900tbl.hxx's prepare_operands and prefix handlers and 900htbl.hxx's tables) and MAME's
-  operation called (`ngp/runtime/src/tlcs900.c`), the same registers, flags, cycles and bus accesses as MAME's core.
+  operation called (`ngp/runtime/src/tlcs900.c`), the same registers, flags, cycles and bus accesses as MAME's core;
+  code the program copies into RAM goes in as overlays, each instruction run only where the RAM holds its bytes.
+  The program's functions (`analysis.py`: from its entries, the vectors, the system calls and the targets of its
+  jumps through a register) and their flow as C (`functions.py`: gotos, tail calls through a trampoline, calls
+  checked where they come back, the calls a program leaves by moving its stack pointer unwound) on
+  `ngp/program.h`, with frame timing (`ngp/frames.h`). The lift (`lift.py`) of every instruction to
+  arcade-decomp's IR, MAME's semantics statement for statement, written as C by `emit_c.py` and checked against
+  MAME's operation on random states (`lift_check.py`); `function.py` builds each function as the decompiler's
+  graph of IR blocks.
 - `x86/`: the decompiler's frontend for 32-bit x86 (Python, on arcade-decomp's `decompiler` and its IR):
   a game's functions decoded with Capstone (`disassembler.py`: their instructions, where each goes, their
   jump tables), lifted to IR (`lift.py`, and `x87.py` for the x87's stack of registers), made graphs of blocks
@@ -155,7 +165,14 @@ which git ignores: it is read, never committed.
       Adventure's cartridge, of the BIOS and of an image of every opcode
 - [x] The TLCS-900/H translated an instruction at a time (`tlcs900/translate.py`): every instruction Sonic Pocket
       Adventure's scenarios run, the same as MAME's core in `ngpref_translated --check-translated`
-- [ ] The translated program's functions and flow as C, on the runtime's board by frames
+- [x] The translated program alone as the CPU from the hand-over on (`ngpref_translated --run-translated`), on
+      the runtime's TMP95C061 devices: Sonic Pocket Adventure's scenarios, every hash the reference's in every frame
+- [x] Frame timing for the NGP (`ngp/frames.h`; `ngpref --timing frames`) and the program as C functions
+      (`tlcs900/analysis.py`, `tlcs900/functions.py`, `ngp/program.h`; `ngpref --run-functions`): Sonic Pocket
+      Adventure's scenarios, every hash the reference's in every frame
+- [x] The TLCS-900/H lifted to arcade-decomp's IR (`tlcs900/lift.py`, `emit_c.py`, `function.py`), checked against
+      MAME's operations on random states (`tlcs900/lift_check.py`)
+- [ ] The decompiled TLCS-900/H program, on the runtime's board by frames
 - [x] The x86 frontend (`x86/`), from robotech-decomp: on Robotech: Battlecry it writes the same C as it did
       in the game's repository (4,380 functions)
 - [ ] The x86 frontend's reader of the program (the XBE) and its calls of the recompiled code apart from the

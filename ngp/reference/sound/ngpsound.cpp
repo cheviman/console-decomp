@@ -4,7 +4,7 @@
  *                 DACs, on the console's time (ngpsound.h)
  *    Version:     0.1.0
  *    Created:     26-11-2026
- *    Modified:    27-11-2026
+ *    Modified:    30-11-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -46,11 +46,14 @@
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <list>
 #include <map>
 #include <memory>
+#include <set>
 #include <ostream>
 #include <stdexcept>
 #include <string>
@@ -123,6 +126,31 @@ public:
 		return done - m_cut;
 	}
 
+	// the timing model takes the interrupts itself, as the core's take_interrupt does in interrupt mode 1 and its
+	// NMI: the return address on the stack, IFF1 off (and IFF2 for the IRQ, kept for the NMI's RETN), the refresh
+	// register counted up, on to the handler
+	void interrupt_to(uint16_t handler, bool nmi)
+	{
+		m_sp.w = uint16_t(m_sp.w - 1);
+		space(ns::AS_PROGRAM).write(m_sp.w, m_pc.b.h);
+		m_sp.w = uint16_t(m_sp.w - 1);
+		space(ns::AS_PROGRAM).write(m_sp.w, m_pc.b.l);
+		m_pc.w = handler;
+		m_iff1 = false;
+		if (!nmi)
+			m_iff2 = false;
+		m_r++;
+	}
+
+	bool interrupts_on() const { return m_iff1; }
+
+	// back to the start of the instruction whose opcode the core read as the slice ended (as s32sound.cpp does)
+	void restart_at(uint16_t address)
+	{
+		m_pc.w = address;
+		m_ref = 0xffff00;
+	}
+
 	// the Z80's registers, for the state hash: PC, SP, AF (F as the flags are now), BC, DE, HL, IX, IY
 	void registers(uint16_t *out)
 	{
@@ -141,8 +169,86 @@ std::unique_ptr<sound_cpu> g_z80;
 uint8_t g_executed[0x10000 / 8];
 uint8_t *g_shared_ram = nullptr;            // the 4 KB both CPUs see, for the state hash
 
+// ---- the timing model (ns_use_timing: the table tools/decompile_sound.py --timing writes): the rules of the
+// runtime's sound_cpu.c, kept around MAME's core by its instruction hook, as arcade-decomp's s32sound.cpp keeps
+// them. The time is the model's: every block of the table adds its cycles when it starts, a condition's longer way
+// its extra ones; the NMI and the IRQ are taken only where a block starts (this code pushes the address and jumps
+// to the handler itself: the core never sees the lines); every access happens at its block's start. At the main
+// loop's top the Z80 takes the interrupts asked for, then stops if its time is past the console's, and else starts a
+// turn; an NMI or an IRQ asked for brings it there at once. An IRQ asked for before the time of the start's write to a
+// port is lost (that write takes the line down). ----
+
+struct block_timing
+{
+	int cycles;
+	uint16_t last;          // the block's last instruction
+	uint8_t length;         // its length
+	int extra;              // its condition's longer way
+};
+
+struct
+{
+	bool on = false;                // the model keeps the Z80's time (while the game's driver runs: wanted, driver)
+	bool wanted = false;
+	std::vector<uint8_t> driver;    // the driver's first bytes, as the timing table says them
+	std::map<uint16_t, block_timing> blocks;
+	std::set<uint16_t> repeats;
+	uint16_t loop = 0;
+	uint16_t irq = 0x38;
+	uint64_t clock = 0;             // where the next block starts, Z80 cycles
+	uint64_t access = 0;            // when the current block's accesses happen
+	uint64_t until = 0;             // where the console stops the Z80 (master clocks)
+	bool stop = false;
+	bool rewind = false;            // the core fetched the loop top's opcode before it stopped
+	bool line = false;              // the IRQ
+	bool nmi = false;               // an NMI asked for, not taken yet
+	bool started = false;           // past its reset: it has come to the main loop's top
+	uint64_t line_down = 0;         // when its start last took the IRQ's line down (master clocks)
+	int previous = -1;
+	uint8_t previous_opcode = 0;
+	const block_timing *current = nullptr;
+} g_model;
+
+constexpr int kInterruptCycles = 13;
+constexpr int kNmiCycles = 11;
+
+uint64_t board_time(uint64_t z80) { return z80 * kZ80Period; }
+uint64_t z80_time(uint64_t board) { return (board + kZ80Period - 1) / kZ80Period; }
+
+// ---- the decompiled program (ns_use_decompiled): the runtime's sound_cpu.c runs it, on these chips ----
+
+const ns_decompiled *g_decompiled = nullptr;            // the decompiled program, while it runs the driver
+const ns_decompiled *g_decompiled_wanted = nullptr;
+const ns_host *g_host = nullptr;
+unsigned g_skip_first = 1, g_skip_last = 0;     // ns_state_skip: the shared RAM's stack, out of the state hash
+
+void decompiled_psg_write(uint64_t, unsigned offset, uint8_t data);
+uint8_t decompiled_comm_read() { return g_host->comm_read(); }
+void decompiled_comm_write(uint8_t data) { g_host->comm_write(data); }
+void decompiled_int5(int state) { g_host->int5(state); }
+// NGP_TRACE_SOUND=FILE: the functions the Z80's program starts, with their time (the decompiled program's
+// sound_trace; MAME's Z80, the entries of NGP_TRACE_SOUND_ENTRIES as it reaches them under the timing model)
+std::FILE *g_sound_trace = nullptr;
+// NGP_SOUND_JUMPS=FILE: where the Z80's JP (HL) went under the timing model, a pair a line (its address, the target),
+// each once: the targets of a jump whose table the driver reads out of the sound data the game loads
+std::FILE *g_sound_jumps = nullptr;
+std::set<uint32_t> g_sound_jumped;
+std::set<uint16_t> g_sound_entries;
+void decompiled_trace(uint16_t address, uint64_t time)
+{
+	if (g_sound_trace)
+		std::fprintf(g_sound_trace, "%04X %llu\n", unsigned(address), (unsigned long long)time);
+}
+
+// The present: while the Z80 runs, its block's or its instruction's. Else it is the console's, for what the
+// TLCS-900/H does to the chips (ns_psg_write). The models' Z80s may be ahead of that time (they stop only at the top
+// of the main loop), but a write of the TLCS-900/H's is not
 uint64_t now()
 {
+	if (g_decompiled)
+		return g_running ? g_decompiled->now() : g_time;
+	if (g_model.on)
+		return g_running ? board_time(g_model.access) : g_time;
 	return g_running ? g_slice_start + uint64_t(g_z80->cycles_done()) * kZ80Period : g_time;
 }
 
@@ -271,18 +377,158 @@ public:
 
 std::unique_ptr<t6w28_chip> g_t6w28;
 
+// (the decompiled program's write: at the time its block starts, which now() gives while it runs)
+void decompiled_psg_write(uint64_t, unsigned offset, uint8_t data)
+{
+	g_t6w28->write(offset, data);
+}
+
+void g_host_attach_decompiled(uint64_t time)
+{
+	static const ns_decompiled_host decompiled_host = { decompiled_psg_write, decompiled_comm_read,
+		decompiled_comm_write, decompiled_int5, decompiled_trace };
+	g_decompiled->attach(time, &decompiled_host);
+}
+
 uint16_t g_z80_pc = 0;
+
+uint8_t z80_byte(uint16_t address)
+{
+	return g_shared_ram && address < 0x1000 ? g_shared_ram[address] : uint8_t(0);
+}
+
+// something asked for that the Z80 takes now: the NMI, or the IRQ if it lets interrupts in
+bool takes_interrupt()
+{
+	return g_model.nmi || (g_model.line && g_z80->interrupts_on() && g_model.previous_opcode != 0xFB);
+}
+
+// a block starts at 'pc': the NMI asked for, then the IRQ if the Z80 takes one, then the block's time
+void start_block(uint16_t pc)
+{
+	while (takes_interrupt())
+	{
+		const bool nmi = g_model.nmi;
+		if (nmi)
+			g_model.nmi = false;
+		pc = nmi ? uint16_t(0x66) : g_model.irq;
+		g_z80->interrupt_to(pc, nmi);
+		g_model.clock += nmi ? kNmiCycles : kInterruptCycles;
+		g_model.previous_opcode = 0;
+	}
+	const auto found = g_model.blocks.find(pc);
+	if (found == g_model.blocks.end())
+	{
+		char text[80];
+		std::snprintf(text, sizeof(text), "the Z80 starts a block at %04X the timing model does not have", unsigned(pc));
+		throw std::runtime_error(text);
+	}
+	g_model.current = &found->second;
+	g_model.access = g_model.clock;
+	g_model.clock += uint64_t(found->second.cycles);
+}
 
 void on_instruction(ns::offs_t address)
 {
 	const uint16_t pc = uint16_t(address);
 	g_z80_pc = pc;
 	g_executed[pc >> 3] |= uint8_t(1u << (pc & 7));
+	if (!g_model.on)
+		return;
+	if (g_sound_jumps && g_model.previous >= 0 && z80_byte(uint16_t(g_model.previous)) == 0xE9
+		&& g_sound_jumped.insert(uint32_t(g_model.previous) << 16 | pc).second)
+	{
+		std::fprintf(g_sound_jumps, "%04X %04X\n", unsigned(g_model.previous), unsigned(pc));
+		std::fflush(g_sound_jumps);
+	}
+	if (g_sound_trace && g_sound_entries.count(pc))
+		std::fprintf(g_sound_trace, "%04X %llu\n", unsigned(pc), (unsigned long long)board_time(g_model.clock));
+	const int previous = g_model.previous;
+	g_model.previous = pc;
+	if (previous == pc && g_model.repeats.count(pc))
+	{
+		g_model.clock += 21;    // another round of a block move
+		return;
+	}
+	// a JP (HL) to where the timing model has no block (a target the decompiler was not given): its time would go
+	// to the block before, so the run stops there (but while NGP_SOUND_JUMPS records the targets)
+	if (previous >= 0 && z80_byte(uint16_t(previous)) == 0xE9 && !g_model.blocks.count(pc) && !g_sound_jumps)
+	{
+		char text[96];
+		std::snprintf(text, sizeof(text), "the Z80's JP (HL) at %04X goes to %04X, where the timing model has no block",
+			unsigned(previous), unsigned(pc));
+		throw std::runtime_error(text);
+	}
+	if (pc == 0x0000)
+		g_model.started = false;
+	if (g_model.blocks.count(pc))
+	{
+		const block_timing *last = g_model.current;
+		if (last != nullptr && previous == last->last && pc != uint16_t(last->last + last->length))
+			g_model.clock += uint64_t(last->extra);
+		if (pc == g_model.loop)
+			g_model.started = true;
+		if (pc == g_model.loop && board_time(g_model.clock) >= g_model.until && !takes_interrupt())
+		{
+			g_model.stop = true;
+			g_model.rewind = true;
+			g_model.previous = previous;
+			g_model.current = nullptr;
+			g_slice_budget -= g_z80->cut_slice(0);
+			return;
+		}
+		start_block(pc);
+	}
+	g_model.previous_opcode = z80_byte(pc);
+}
+
+// the timing model: the Z80 up to the main loop's top past 'until'
+void run_model(uint64_t until)
+{
+	if (!g_z80_enabled)
+	{
+		g_model.clock = std::max(g_model.clock, z80_time(until));
+		return;
+	}
+	if (g_model.rewind)
+	{
+		if (board_time(g_model.clock) >= until && !takes_interrupt())
+			return;
+		g_z80->restart_at(g_model.loop);
+		g_model.rewind = false;
+	}
+	g_model.until = until;
+	g_model.stop = false;
+	while (!g_model.stop)
+	{
+		g_slice_budget = 1 << 20;
+		g_running = true;
+		const int done = g_z80->run_slice(g_slice_budget);
+		g_running = false;
+		g_z80_cycles += uint64_t(std::max(done, 0));
+	}
 }
 
 // the Z80 (while the console lets it run) up to board time 'until'
 void run_to(uint64_t until)
 {
+	if (g_decompiled)
+	{
+		if (until > g_time)
+		{
+			g_running = true;
+			g_decompiled->run(until);
+			g_running = false;
+			g_time = until;
+		}
+		return;
+	}
+	if (g_model.on)
+	{
+		run_model(until);
+		g_time = std::max(g_time, until);
+		return;
+	}
 	while (g_time < until)
 	{
 		if (!g_z80_enabled)
@@ -360,6 +606,9 @@ extern "C" void ns_attach(uint64_t time, uint8_t *shared_ram, const ns_host *hos
 	g_z80->space(ns::AS_IO).read = [](ns::offs_t) -> uint8_t { return uint8_t(0); };
 	g_z80->space(ns::AS_IO).write = [host](ns::offs_t, uint8_t) {
 		g_z80->set_input_line(ns::INPUT_LINE_IRQ0, ns::CLEAR_LINE);
+		if (!g_model.started)
+			g_model.line_down = board_time(g_model.access);
+		g_model.line = false;
 		host->int5(0);
 	};
 	g_z80->irq_vector = []() { return 0xff; };
@@ -398,6 +647,28 @@ extern "C" void ns_attach(uint64_t time, uint8_t *shared_ram, const ns_host *hos
 	g_shared_ram = shared_ram;
 	std::memset(g_executed, 0, sizeof(g_executed));
 	g_mix.clear();
+	g_model.clock = z80_time(time);
+	g_model.line = g_model.nmi = g_model.stop = g_model.rewind = g_model.started = false;
+	g_model.line_down = 0;
+	g_model.previous = -1;
+	g_model.previous_opcode = 0;
+	g_model.current = nullptr;
+	g_host = host;
+	g_decompiled = nullptr;
+	g_model.on = false;
+	if (const char *path = std::getenv("NGP_SOUND_JUMPS"))
+		g_sound_jumps = std::fopen(path, "w");
+	if (const char *path = std::getenv("NGP_TRACE_SOUND"))
+	{
+		g_sound_trace = std::fopen(path, "w");
+		if (const char *entries = std::getenv("NGP_TRACE_SOUND_ENTRIES"))
+		{
+			std::ifstream in(entries);
+			std::string word;
+			while (in >> word)
+				g_sound_entries.insert(uint16_t(std::stoul(word, nullptr, 16)));
+		}
+	}
 }
 
 extern "C" void ns_run_until(uint64_t time)
@@ -405,9 +676,46 @@ extern "C" void ns_run_until(uint64_t time)
 	run_to(time);
 }
 
+// The game's driver in the shared RAM (the timing table's signature): the model and the decompiled program are its
+bool driver_present()
+{
+	if (g_model.driver.empty() || !g_shared_ram)
+		return false;
+	return std::memcmp(g_shared_ram, g_model.driver.data(), g_model.driver.size()) == 0;
+}
+
 extern "C" void ns_z80_start(uint64_t time)
 {
+	// (the Z80 starts from its reset: from here it runs the game's driver as the model or the decompiled program
+	// says, or the code the RAM holds on MAME's core, freely)
 	run_to(time);
+	const bool driver = driver_present();
+	g_model.on = g_model.wanted && driver && !g_decompiled_wanted;
+	const bool decompiled = g_decompiled_wanted && driver;
+	if (decompiled && !g_decompiled)
+	{
+		g_decompiled = g_decompiled_wanted;
+		g_host_attach_decompiled(time);
+	}
+	else if (!decompiled)
+		g_decompiled = nullptr;
+	if (g_decompiled)
+	{
+		g_running = true;
+		g_decompiled->start(time);
+		g_running = false;
+		g_time = std::max(g_time, time);
+		g_z80_enabled = true;
+		return;
+	}
+	if (g_model.on)
+	{
+		g_model.clock = std::max(g_model.clock, z80_time(time));
+		g_model.line = g_model.nmi = g_model.rewind = g_model.started = false;
+		g_model.previous = -1;
+		g_model.previous_opcode = 0;
+		g_model.current = nullptr;
+	}
 	g_z80->reset();
 	g_z80->set_input_line(ns::INPUT_LINE_IRQ0, ns::CLEAR_LINE);
 	g_z80_enabled = true;
@@ -415,20 +723,59 @@ extern "C" void ns_z80_start(uint64_t time)
 
 extern "C" void ns_z80_stop(uint64_t time)
 {
+	if (g_decompiled)
+	{
+		g_running = true;
+		g_decompiled->stop(time);
+		g_running = false;
+		g_time = std::max(g_time, time);
+		g_z80_enabled = false;
+		return;
+	}
 	run_to(time);
 	g_z80_enabled = false;
 }
 
 extern "C" void ns_z80_nmi(uint64_t time)
 {
+	if (g_decompiled)
+	{
+		g_running = true;
+		g_decompiled->nmi(time);
+		g_running = false;
+		g_time = std::max(g_time, time);
+		return;
+	}
 	run_to(time);
+	if (g_model.on)
+	{
+		g_model.nmi = true;
+		run_model(time);        // (its handler, between two turns. Stopped, the Z80 takes nothing)
+		return;
+	}
 	g_z80->set_input_line(ns::INPUT_LINE_NMI, ns::ASSERT_LINE);
 	g_z80->set_input_line(ns::INPUT_LINE_NMI, ns::CLEAR_LINE);
 }
 
 extern "C" void ns_z80_irq(uint64_t time)
 {
+	if (g_decompiled)
+	{
+		g_running = true;
+		g_decompiled->irq(time);
+		g_running = false;
+		g_time = std::max(g_time, time);
+		return;
+	}
 	run_to(time);
+	if (g_model.on)
+	{
+		if (time < g_model.line_down)
+			return;
+		g_model.line = true;
+		run_model(time);
+		return;
+	}
 	g_z80->set_input_line(ns::INPUT_LINE_IRQ0, ns::ASSERT_LINE);
 }
 
@@ -493,12 +840,18 @@ extern "C" uint64_t ns_frame_samples_hash(void)
 extern "C" uint64_t ns_state_hash(void)
 {
 	uint64_t hash = 0xcbf29ce484222325ull;
-	// the Z80's registers
-	uint16_t registers[8];
-	g_z80->registers(registers);
-	hash = hash_bytes(registers, sizeof(registers), hash);
-	// the 4 KB shared RAM
-	hash = hash_bytes(g_shared_ram, 0x1000, hash);
+	// the Z80's registers (but with ns_state_skip: the decompiled program keeps them in its variables)
+	if (g_skip_first > g_skip_last)
+	{
+		uint16_t registers[8];
+		g_z80->registers(registers);
+		hash = hash_bytes(registers, sizeof(registers), hash);
+		hash = hash_bytes(g_shared_ram, 0x1000, hash);
+		return hash;
+	}
+	// the 4 KB shared RAM, but its stack
+	hash = hash_bytes(g_shared_ram, g_skip_first, hash);
+	hash = hash_bytes(g_shared_ram + g_skip_last + 1, 0x1000 - (g_skip_last + 1), hash);
 	return hash;
 }
 
@@ -515,7 +868,70 @@ extern "C" uint32_t ns_mix_rate(void)
 
 extern "C" uint64_t ns_z80_cycles(void)
 {
-	return g_z80_cycles;
+	return g_decompiled ? g_decompiled->cycles() : g_z80_cycles;
+}
+
+extern "C" void ns_t6w28_state(ngp_t6w28 *chip, uint64_t *made)
+{
+	*chip = g_runtime_t6w28;
+	*made = g_t6w28_samples.made;
+}
+
+extern "C" void ns_state_skip(unsigned first, unsigned last)
+{
+	g_skip_first = first;
+	g_skip_last = last;
+}
+
+extern "C" void ns_use_decompiled(const ns_decompiled *program)
+{
+	g_decompiled_wanted = program;
+}
+
+extern "C" bool ns_use_timing(const char *path)
+{
+	std::ifstream in(path);
+	if (!in)
+		return false;
+	std::string kind;
+	while (in >> kind)
+	{
+		if (kind == "loop" || kind == "irq" || kind == "repeat")
+		{
+			std::string address;
+			in >> address;
+			const uint16_t value = uint16_t(std::stoul(address, nullptr, 16));
+			if (kind == "loop")
+				g_model.loop = value;
+			else if (kind == "irq")
+				g_model.irq = value;
+			else
+				g_model.repeats.insert(value);
+		}
+		else if (kind == "driver")
+		{
+			std::string address, bytes;
+			in >> address >> bytes;
+			g_model.driver.clear();
+			for (size_t at = 0; at + 1 < bytes.size(); at += 2)
+				g_model.driver.push_back(uint8_t(std::stoul(bytes.substr(at, 2), nullptr, 16)));
+		}
+		else if (kind == "block")
+		{
+			std::string address, last;
+			int cycles = 0, length = 0, extra = 0;
+			in >> address >> cycles >> last >> length >> extra;
+			g_model.blocks[uint16_t(std::stoul(address, nullptr, 16))] = { cycles, uint16_t(std::stoul(last, nullptr, 16)),
+				uint8_t(length), extra };
+		}
+		else
+		{
+			std::string rest;
+			std::getline(in, rest);
+		}
+	}
+	g_model.wanted = !g_model.blocks.empty() && !g_model.driver.empty();
+	return g_model.wanted;
 }
 
 extern "C" const uint8_t *ns_executed(void)

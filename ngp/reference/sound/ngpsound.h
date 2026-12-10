@@ -78,6 +78,43 @@ const uint8_t *ns_executed(void);
 /* The address of the Z80's instruction running now */
 uint16_t ns_z80_pc(void);
 
+/* --sound-timing: MAME's Z80 keeps the timing model's rules (the table tools/decompile_sound.py --timing writes:
+   the runtime's sound_cpu.c's rules), so that the decompiled program compares with it sample for sample; false
+   when the file has no blocks. Before ns_attach */
+bool ns_use_timing(const char *path);
+
+/* The decompiled program in place of MAME's Z80 (the runtime's sound_cpu.c, which the host hands over as these
+   functions): it reaches the chips and the console through 'host'. Before ns_attach */
+typedef struct ns_decompiled_host
+{
+	void (*psg_write)(uint64_t time, unsigned offset, uint8_t data);
+	uint8_t (*comm_read)(void);
+	void (*comm_write)(uint8_t data);
+	void (*int5)(int state);
+	void (*trace)(uint16_t address, uint64_t time);
+} ns_decompiled_host;
+
+typedef struct ns_decompiled
+{
+	void (*attach)(uint64_t time, const ns_decompiled_host *host);
+	void (*run)(uint64_t time);
+	void (*start)(uint64_t time);
+	void (*stop)(uint64_t time);
+	void (*nmi)(uint64_t time);
+	void (*irq)(uint64_t time);
+	uint64_t (*now)(void);
+	uint64_t (*cycles)(void);
+} ns_decompiled;
+
+void ns_use_decompiled(const ns_decompiled *program);
+
+/* The sound state's hash without the Z80's registers and the shared RAM's FIRST-LAST (its stack), which the
+   decompiled program keeps in its variables */
+void ns_state_skip(unsigned first, unsigned last);
+
+/* The runtime's T6W28 as it is now, and the samples it has made (from time 0) */
+void ns_t6w28_state(struct ngp_t6w28 *chip, uint64_t *made);
+
 /* The runtime's T6W28 (ngp/t6w28.h), run beside MAME's with the same writes and the same runs of samples: the
    values (two a sample) where it gave another than MAME's since ns_attach */
 uint64_t ns_t6w28_unlike(void);

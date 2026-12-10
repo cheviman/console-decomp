@@ -11,7 +11,8 @@
  *    0.289's ngp.cpp with the player's BIOS, on its two paths: from its reset, and at its restart at FF1800 when
  *    the NVRAM was loaded (ngp/bios.h says what each leaves). The values come from the hand-over's lists and from
  *    the BIOS's last steps read in its code; the names from Valley Bell's disassembly (spa.asm) where it has them,
- *    else from MAME's. ngpref --boot puts the boot in place of the BIOS at the hand-over and compares it.
+ *    else from MAME's. ngpref --boot puts the boot in place of the BIOS at the hand-over and compares it. What the
+ *    BIOS's run leaves beyond its writes (ngp_bios_leave) is the host's values, put where the chips keep them.
  */
 
 #include "ngp/bios.h"
@@ -276,4 +277,36 @@ void ngp_bios_boot(const ngp_boot *boot, uint32_t entry, void (*write)(uint32_t 
 	cpu->xiy = 0x00FF23DF; /* the RETI it put in every vector, FF239D */
 	cpu->xiz = 0x6480; /* left by the BIOS's earlier routines */
 	cpu->xssp = 0x6C00; /* the stack under the entry it keeps at 6C00 */
+}
+
+#define INTET32      4       /* the TMP95C061's int_reg of timers 2 and 3 */
+#define K2GE_STATUS  0x010   /* the K2GE's status: bit 6 in VBLANK */
+
+void ngp_bios_leave(const ngp_boot *boot, const ngp_boot_cpu *cpu, ngp_tmp95c061 *chip, uint8_t *k2ge)
+{
+	const ngp_boot_run *run = &boot->run;
+	const int vblank = run->time % NGP_FRAME_CLOCKS / NGP_LINE_CLOCKS >= NGP_VBLANK_LINE;
+	unsigned channel;
+
+	if (boot->restart)
+		ngp_board.clock = run->clock;
+	chip->timer_pre = run->timer_pre;
+	chip->to1 = run->to1;
+	chip->to3 = run->to3;
+	ngp_board.old_to3 = run->to3;
+	if (run->timer3_request)
+		chip->int_reg[INTET32] |= 0x80;
+	if (vblank)
+	{
+		chip->level[NGP_TMP95C061_INT4] = 1;
+		k2ge[K2GE_STATUS] |= 0x40;
+	}
+	for (channel = 0; channel < 4; channel++)
+	{
+		chip->dmas[channel] = cpu->dmas[channel];
+		chip->dmad[channel] = cpu->dmad[channel];
+		chip->dmac[channel] = cpu->dmac[channel];
+		chip->dmam[channel] = cpu->dmam[channel];
+	}
+	chip->check_irqs = 0;
 }
