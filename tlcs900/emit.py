@@ -4,7 +4,7 @@
 Name:        emit.py
 Description: writes a Neo Geo Pocket Color game's TLCS-900/H functions as C, through arcade-decomp's decompiler
              writer (decompiler/emit.py)
-Version:     0.1.1
+Version:     0.2.0
 Created:     29-11-2026
 Modified:    10-12-2026
 Author:      Sebastian Toyos
@@ -21,7 +21,7 @@ I/O (000080-0000BF), the Z80's RAM (007000-007FFF) and the K2GE (008000-00BFFF) 
 bus (ngp_read8 and ngp_write8: their reads and writes do things) by the names symbols.txt gives them. A computed
 address no structure explains goes over the bus too. The effects print as calls of the runtime (ngp/game.h): a
 frame wait and HALT, where the time passes and the interrupts come; SWI; EI and a POP SR, after which the
-interrupts are checked (the SR itself is a register of the C, sr_rest); an object's end; a call through a register no scenario
+interrupts are checked (the SR itself is a register of the C, sr_rest); an object's end; the program's restart; a call through a register no scenario
 took; LDC's control registers.
 """
 import re
@@ -41,6 +41,9 @@ MADE_UP = re.compile(r"(?:byte|word|dword|unk|off)_[0-9A-Fa-f]+")    # (IDA's na
 WORK_RAM = (0x004000, 0x007000)
 ROM = ((0x200000, 0x400000), (0xFF0000, 0x1000000))
 BIOS_CODE = (0xFF0000, 0x1000000)    # the BIOS's ROM: its code and its records
+# the entries a restart's tail call goes to (function.Builder's restarts): Effect("restart") before it is the C's
+# ngp_restart(), which never comes back, so the tail call writes nothing. The game sets it (the BIOS's hand-over)
+RESTART_ENTRIES = frozenset()
 # the console's registers a game's symbols.txt may not name, by their names in ngp/runtime/src/bios.c (what the boot
 # writes) but where it says another source. The ports' own are Port1 and the like: P1 or PA would be a macro too
 # short to be safe. One with no source has no row, and keeps the name made of its address
@@ -379,6 +382,8 @@ class Writer(emit.FunctionWriter):
 		if isinstance(end, ir.ComputedJump):
 			# a jump through a register to code no scenario reached: the runtime's, which stops the program
 			return [f"ngp_invalid_jump({self.exact(end.address)});", self.return_text()]
+		if isinstance(end, ir.TailCall) and end.target in RESTART_ENTRIES:
+			return []
 		return super().ending(end)
 
 	def rom_address_name(self, node):
@@ -406,6 +411,8 @@ class Writer(emit.FunctionWriter):
 			return ["ngp_reti();"]
 		if name == "object_end":
 			return ["ngp_object_end();"]
+		if name == "restart":
+			return ["ngp_restart();"]
 		if name == "power_off":
 			return ["ngp_power_off();"]
 		if name == "code_copied":

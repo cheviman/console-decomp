@@ -2,8 +2,8 @@
  *    Name:        game.c
  *    Description: what a Neo Geo Pocket Color game's decompiled C calls (ngp/game.h): the waits, where the time
  *                 passes and the interrupts are taken; the SR's changes; the object loop's call and an object's
- *                 end; LDC's control registers; the faults
- *    Version:     0.2.0
+ *                 end; the program's restart; LDC's control registers; the faults
+ *    Version:     0.3.0
  *    Created:     29-11-2026
  *    Modified:    10-12-2026
  *    Author:      Sebastian Toyos
@@ -399,6 +399,26 @@ void ngp_object_end(void)
 	}
 	ngp_game_objects_ended++;
 	longjmp(object_loop, 1);
+}
+
+/* The program's restart: out of the object loop's call and of every function down to the entry's mark, which runs
+   the entry again (the CPU's SP set back drops the same: the stack the program was in is never popped) */
+jmp_buf ngp_restart_point;
+uint64_t ngp_game_restarts;
+static int restart_marked;
+
+void ngp_restart_marked(void)
+{
+	restart_marked = 1;
+}
+
+NGP_NORETURN void ngp_restart(void)
+{
+	if (!restart_marked)
+		stop("the program's restart with no entry's mark (ngp_restart_point)", 0);
+	ngp_game_restarts++;
+	in_object = 0;
+	longjmp(ngp_restart_point, 1);
 }
 
 void ngp_unknown_call(uint32_t address, uint32_t at)

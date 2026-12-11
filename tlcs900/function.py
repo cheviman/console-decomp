@@ -4,9 +4,9 @@
 Name:        function.py
 Description: the TLCS-900/H program's functions (tlcs900/analysis.py) as control-flow graphs of IR blocks, for
              the decompiler's passes (arcade-decomp's decompiler/)
-Version:     0.1.0
+Version:     0.2.0
 Created:     29-11-2026
-Modified:    01-12-2026
+Modified:    10-12-2026
 Author:      Sebastian Toyos
 
 Every instruction lifted to IR: the data instructions by tlcs900/lift.py, the control here, as arcade-decomp's
@@ -19,7 +19,7 @@ condition (tlcs900/lift.py's condition: tl_condition_true from the flags); DJNZ 
 jump through a register is a ComputedJump to its effective address (a function the analysis made of every
 target ngpref --jumps saw); a call is a Call, through a register with the targets it saw; SWI is
 Effect("swi", n) (the runtime pushes the PC and the SR and runs the vector's handler), but a system call (the
-BIOS's SWI 1), which is its handler's instructions, a call of its routine and the SR put back; RET a Return, RETI an InterruptReturn; an object's end (the SP set back to the object loop's) Effect("object_end").
+BIOS's SWI 1), which is its handler's instructions, a call of its routine and the SR put back; RET a Return, RETI an InterruptReturn; an object's end (the SP set back to the object loop's) Effect("object_end"); the program's restart (the SP set back to the entry's, and a jump to the entry) Effect("restart").
 A function that the host does (the console going off) is its Effect alone, and where the code goes on to what the
 program leaves out, Effect("invalid_jump"), with which the runtime stops.
 The LDIR that copies code of the program to the RAM is Effect("code_copied", to, length), which copies nothing, and what it leaves in the registers.
@@ -215,7 +215,7 @@ class Builder:
 
 	def __init__(self, program, banks, waits=(), slots=None, redirects=None, system_calls=None, object_ends=(),
 	             system_call_code=(), pushed_returns=None, code_copies=(), copied_handlers=None,
-	             host_functions=None, stops=(), operand_labels=None):
+	             host_functions=None, stops=(), operand_labels=None, restarts=None):
 		self.program = program
 		# {an instruction's address: {its operand's position: (label, the label's address, offset)}}: the data labels
 		# the listing names in the instructions' operands, whose constants the lift marks (ir.Mark: the data's
@@ -245,6 +245,11 @@ class Builder:
 		# load as it is, then Effect("object_end"), with which the runtime comes back out of that call from
 		# however deep the object's routine is
 		self.object_ends = {address & MASK for address in object_ends}
+		# the instructions that set the SP back to where the entry left it (Sonic Pocket Adventure's LD XSP,(4002),
+		# whose JRL goes to the entry): the load as it is, then Effect("restart"), with which the runtime runs the
+		# entry again from out of every function the program is in. The jump after it stays the tail call it is, for
+		# the data flow (the entry never comes back); the C writes ngp_restart() alone (emit.RESTART_ENTRIES)
+		self.restarts = {address & MASK for address in restarts or ()}
 		# {address of a SWI: the system call it makes}: the BIOS's SWI 1 handler calls its table's routine for
 		# the RW3 the caller set (FFFE00 + 4 * RW3), with the interrupts masked and in bank 3, and its RETI puts
 		# the SR back after it: the handler's instructions, the call, and the SR and the flags put back
@@ -393,6 +398,12 @@ class Builder:
 				raise lift.Unsupported(f"{address:06X}: {instruction.text} (an object's end)")
 			block.statements += lifter.statements + [ir.Effect("object_end")]
 			block.end = ir.Return()
+			return
+		if address in self.restarts:
+			lifter.prefix = f"t{address:06X}_"
+			if not lift.lift_data(lifter, instruction):
+				raise lift.Unsupported(f"{address:06X}: {instruction.text} (the program's restart)")
+			block.statements += lifter.statements + [ir.Effect("restart")]
 			return
 		lifter.prefix = f"t{address:06X}_"
 		if address in self.code_copies:

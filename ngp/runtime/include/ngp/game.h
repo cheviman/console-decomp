@@ -3,7 +3,7 @@
  *    Description: what a Neo Geo Pocket Color game's decompiled C (console-decomp's tlcs900/emit.py, through
  *                 arcade-decomp's decompiler) reads, writes and calls: the memories by address, the console's
  *                 bus, the pointers within a page, the runtime's effects and the core's helpers
- *    Version:     0.2.0
+ *    Version:     0.3.0
  *    Created:     29-11-2026
  *    Modified:    10-12-2026
  *    Author:      Sebastian Toyos
@@ -37,6 +37,7 @@
 #include "ngp/tlcs900_lifted.h"
 #include "ngp/tmp95c061.h"
 
+#include <setjmp.h>                              /* ngp_restart_point */
 #include <stddef.h>
 #include <stdint.h>
 
@@ -238,6 +239,14 @@ extern uint32_t xiz, xiy, memory_sp;
 void ngp_frame_wait(void);
 void ngp_halt(void);
 void ngp_object_end(void);
+/* The program's restart: the SP set back to where the entry left it and a jump to the entry (Sonic Pocket Adventure's
+   A + B + Option, CheckGameReset). The runtime comes back out of every function the program is in, to the mark the
+   entry (the game's table.c) sets with setjmp(ngp_restart_point), which runs the entry again (what the entry takes
+   of the registers is the generation's to settle: Sonic Pocket Adventure's only pushes XHL3 into RAM it clears) */
+extern jmp_buf ngp_restart_point;
+extern uint64_t ngp_game_restarts;               /* the count of them */
+void ngp_restart_marked(void);                   /* the entry's mark is set: ngp_restart can go back to it */
+NGP_NORETURN void ngp_restart(void);
 void ngp_swi(unsigned number, uint32_t next);
 void ngp_ei(unsigned level);                     /* EI (the C sets the IFF): the check comes after the next instruction */
 void ngp_check(void);                             /* that check (MAME's before an instruction) */
