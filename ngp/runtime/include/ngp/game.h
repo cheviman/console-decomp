@@ -231,10 +231,9 @@ void call_code(uint32_t address);                /* the object loop's call of th
 /* The SR's bits but the flags (the IFF, the RFP, the system mode, F's bits 3 and 5), and F''s bits 3 and 5:
    the program's context, which the runtime's interrupts share */
 extern uint32_t sr_rest, f_alt_rest;
-/* XIZ (the object running), XIY (which the objects' routines leave to each other) and the SP of the functions
-   whose stack stays in memory: the other registers the whole program shares, which the host sets from the
-   hand-over (the game's table.c defines them) */
-extern uint32_t xiz, xiy, memory_sp;
+/* XIZ (the object running) and the SP of the functions whose stack stays in memory: the other registers the whole
+   program shares, which the host sets from the hand-over (the game's table.c defines them) */
+extern uint32_t xiz, memory_sp;
 
 void ngp_frame_wait(void);
 void ngp_halt(void);

@@ -84,7 +84,6 @@ void decompiled_power_off()
 	hand_over[18] = g_tr.xiz.d;
 	hand_over[19] = g_tr.xssp.d;
 	xiz = g_tr.xiz.d;
-	xiy = g_tr.xiy.d;
 	sr_rest = g_tr.sr.w.l & ~0xD7u;
 	f_alt_rest = g_tr.f2.b.l & ~0xD7u;
 	memory_sp = g_tr.xssp.d;
