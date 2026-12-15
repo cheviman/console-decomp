@@ -85,11 +85,23 @@ uint32_t save_read(uint32_t address);            /* a byte of the save blocks, o
 
 /* ---- the interrupts and the time ---- */
 
-void irq_off(void);                              /* EI 7: only the NMI */
-void irq_on(void);                               /* EI 0: every one */
+/* The program masks the interrupts (all but the NMI) and unmasks them (all), and takes the pending ones where it says
+   (irq_point). A mask and what it was are one value, which the program only keeps: irq_save gives the state that is
+   in force and irq_restore puts it back, and takes the pending interrupts. The Pocket's state is the SR's level and
+   its system bits; it is no business of the program's */
+void irq_off(void);
+void irq_on(void);
 void irq_point(void);                            /* where a pending interrupt is taken */
-void irq_return(void);                           /* a system call's RETI put the SR back */
-void irq_restored(void);                         /* the SR put back by the program */
+/* The program's handlers: its table of 36 words in the cartridge (the interrupt vectors, as the program's header
+   gives them) is what the console runs on each interrupt. The Pocket copies it to the BIOS's RAM, where the BIOS's
+   handlers read it */
+void irq_vectors_install(uint32_t table);
+uint32_t irq_save(void);
+void irq_restore(uint32_t state);
+/* A call of the BIOS that the program makes through the vector (a SWI): the BIOS's entry masks the interrupts and its
+   return puts them back. The call itself is a function of the BIOS's files (SYS_PATCH, Bios_ClockGear and the like) */
+void system_call_begin(void);
+void system_call_end(void);
 void frame_wait(void);                           /* the program waits, and the time passes */
 
 #ifdef __cplusplus

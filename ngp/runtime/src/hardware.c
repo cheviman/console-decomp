@@ -187,11 +187,13 @@ uint32_t save_read(uint32_t address)
 
 void irq_off(void)
 {
+	sr_rest = (sr_rest & 0x8FFFu) | 0x7000u;         /* the SR's level (IFF) 7 */
 	ngp_ei(7);
 }
 
 void irq_on(void)
 {
+	sr_rest = sr_rest & 0x8FFFu;                     /* level 0 */
 	ngp_ei(0);
 }
 
@@ -200,14 +202,33 @@ void irq_point(void)
 	ngp_check();
 }
 
-void irq_return(void)
+void irq_vectors_install(uint32_t table)
 {
-	ngp_reti();
+	uint32_t index;
+
+	for (index = 0; index < 0x48u; index += 2u)  /* 36 words */
+		RAM16(0x6FB8u + index) = DATA16(table + index);  /* BIOSIntVectors */
 }
 
-void irq_restored(void)
+uint32_t irq_save(void)
 {
+	return sr_rest & ~0xD7u;                         /* PUSH SR: all of it but the flags */
+}
+
+void irq_restore(uint32_t state)
+{
+	sr_rest = state;                                 /* POP SR */
 	ngp_sr_written();
+}
+
+void system_call_begin(void)
+{
+	ngp_ei(7);
+}
+
+void system_call_end(void)
+{
+	ngp_reti();
 }
 
 void frame_wait(void)
