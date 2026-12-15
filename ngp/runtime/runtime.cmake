@@ -26,8 +26,13 @@ endif()
 
 # What a game's decompiled C calls (ngp/game.h): its own library, since the function form's runtime (program.c)
 # has functions of the same names
-add_library(ngp_game STATIC ${NGP_RUNTIME}/src/game.c ${NGP_RUNTIME}/src/data_assets.c ${NGP_RUNTIME}/src/sound_cpu.c)
+add_library(ngp_game STATIC ${NGP_RUNTIME}/src/game.c ${NGP_RUNTIME}/src/hardware.c ${NGP_RUNTIME}/src/data_assets.c
+	${NGP_RUNTIME}/src/sound_cpu.c)
 target_link_libraries(ngp_game PUBLIC ngp_runtime)
+# A check's build (ngp/hardware.h): a call of the hardware's interface at an address outside its region stops the program
+if(NGP_HARDWARE_CHECK)
+	target_compile_definitions(ngp_game PRIVATE NGP_HARDWARE_CHECK=1)
+endif()
 
 # The reader of the player's cartridge is the Mega Drive's (md/cartridge.h: a ROM file, a .zip holding it or
 # a folder, known by its CRC32), which knows nothing of the console it reads for

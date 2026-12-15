@@ -1190,6 +1190,17 @@ void int5(int state)
 	g_cpu->set_input_line(TLCS900_INT5, state ? ASSERT_LINE : CLEAR_LINE);
 }
 
+#ifdef NGP_RAM_IMAGE
+// The game's C keeps variables of the work RAM in its own memory (ram_image.c, generated): the RAM's image of them,
+// taken at the hand-over, written before a frame's hashes and junk after, so that a read of one by address shows
+extern "C" {
+void ngp_ram_image_load(void);
+void ngp_ram_image_write(void);
+void ngp_ram_image_poison(void);
+void ngp_ram_image_poke(uint32_t address, uint8_t value);
+}
+#endif
+
 void script_poke(void *context, uint32_t address, uint8_t value)
 {
 	(void)context;
@@ -1198,6 +1209,9 @@ void script_poke(void *context, uint32_t address, uint8_t value)
 		if (ngp_code_copies.count)
 			copy_mark(NGP_COPY_NO_PC, address);
 		ngp_board.main_ram[address - 0x4000] = value;
+#ifdef NGP_RAM_IMAGE
+		ngp_ram_image_poke(address, value);
+#endif
 	}
 	else if (address >= 0x7000 && address < 0x8000)
 	{
@@ -2260,6 +2274,9 @@ int main(int argc, char **argv)
 			const int16_t *mix = ns_frame_mix(&count);
 			sound_mix.insert(sound_mix.end(), mix, mix + count * 2);
 		}
+#ifdef NGP_RAM_IMAGE
+		ngp_ram_image_write();
+#endif
 		if (hashes.is_open())
 		{
 			char text[48];
@@ -2291,6 +2308,9 @@ int main(int argc, char **argv)
 			if (video_dump_frames.count(frame))
 				write_bmp(video_folder + "/frame_" + std::to_string(frame) + ".bmp");
 		}
+#ifdef NGP_RAM_IMAGE
+		ngp_ram_image_poison();
+#endif
 	};
 
 	int status = 0;

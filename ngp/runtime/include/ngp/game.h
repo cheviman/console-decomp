@@ -32,6 +32,7 @@
 #define NGP_GAME_H
 
 #include "ngp/copies.h"
+#include "ngp/hardware.h"                        /* the hardware's interface */
 #include "ngp/machine.h"
 #include "ngp/ram.h"                             /* ram_at */
 #include "ngp/tlcs900_lifted.h"
@@ -231,9 +232,12 @@ void call_code(uint32_t address);                /* the object loop's call of th
 /* The SR's bits but the flags (the IFF, the RFP, the system mode, F's bits 3 and 5), and F''s bits 3 and 5:
    the program's context, which the runtime's interrupts share */
 extern uint32_t sr_rest, f_alt_rest;
-/* XIZ (the object running) and the SP of the functions whose stack stays in memory: the other registers the whole
-   program shares, which the host sets from the hand-over (the game's table.c defines them) */
-extern uint32_t xiz, memory_sp;
+/* The SP of the functions whose stack stays in memory, which the host sets from the hand-over (the game's table.c
+   defines it); and XIZ, the object running, which the game's C keeps in its own type: its address, set and read
+   through the functions table.c gives */
+extern uint32_t memory_sp;
+void ngp_game_set_object(uint32_t address);
+uint32_t ngp_game_object(void);
 
 void ngp_frame_wait(void);
 void ngp_halt(void);

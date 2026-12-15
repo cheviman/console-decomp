@@ -42,7 +42,7 @@ void decompiled_frame_end(uint64_t frame, uint64_t time)
 {
 	if (g_dc_trace)
 		std::fprintf(g_dc_trace, "%" PRIu64 " end SR %04X SP %06X XIZ %06X chip %d\n", frame, unsigned(sr_rest),
-			unsigned(memory_sp), unsigned(xiz), int(g_runtime_cpu.check_irqs));
+			unsigned(memory_sp), unsigned(ngp_game_object()), int(g_runtime_cpu.check_irqs));
 	board_frame_end(frame, time);
 	ngp_game_frame_ended();
 }
@@ -83,7 +83,7 @@ void decompiled_power_off()
 	hand_over[17] = g_tr.xiy.d;
 	hand_over[18] = g_tr.xiz.d;
 	hand_over[19] = g_tr.xssp.d;
-	xiz = g_tr.xiz.d;
+	ngp_game_set_object(g_tr.xiz.d);
 	sr_rest = g_tr.sr.w.l & ~0xD7u;
 	f_alt_rest = g_tr.f2.b.l & ~0xD7u;
 	memory_sp = g_tr.xssp.d;
@@ -120,6 +120,9 @@ void decompiled_power_off()
 	int why = setjmp(g_fn_jump);
 	if (why == 0)
 	{
+#ifdef NGP_RAM_IMAGE
+		ngp_ram_image_load();
+#endif
 		ngp_game_entry(hand_over);
 		g_fn_fault = "the program's first function came back";
 		why = 2;
