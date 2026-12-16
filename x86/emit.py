@@ -70,6 +70,9 @@ def float_literal(bits):
 FLOAT_BITS = re.compile(r"(\w+)_BITS(?=[(\[]|$)")
 FLOAT_READ = "\x01"    # marks a float slot an x87 load reads (X86Names.float_slot), taken out of the C written
 REGISTER_NAME = re.compile(r"(eax|ebx|ecx|edx|esi|edi|ebp)(_\d+)?")
+# names that say only where a value was, which a slot takes from nobody (held_name)
+PLACE_NAME = re.compile(r"e[abcd]x|e[sd]i|e[bs]p|arg\d*|stack(?:_[0-9A-F]+)?|saved(?:_\w+)?|f[0-7]|t\d+|p_\w+|"
+                        r"value|frame|ignored|result|local")
 
 
 def closing(text, at):
@@ -1261,15 +1264,111 @@ class X86Writer(emit.FunctionWriter):
         return super().memory(address, bits, key)
 
     def slot_hint(self, offset):
-        """The core's saved_NAME, but for a slot that holds an address of a guest frame (g_esp, g_esp + n:
-        decompile.py, arguments.guest_frame): that is a local's address, not g_esp saved to be put back."""
+        """The name of what the slot holds (slot_holds), else the core's saved_NAME as NAME; none for a slot
+        that holds an address of a guest frame (g_esp, g_esp + n: decompile.py, arguments.guest_frame): that is a
+        local's address, not g_esp saved to be put back. Where decompile.py has not turned typed_local_names on,
+        the core's saved_NAME."""
         if getattr(self.function, "guest_frame", None) is not None:
             for block in self.function.blocks.values():
                 for statement in block.statements:
                     if isinstance(statement, ir.SetStack) and statement.offset == offset and any(
                             isinstance(node, ir.Reg) and node.index in (MEMORY_SP, FRAME) for node in ir.walk(statement.value)):
                         return None
-        return super().slot_hint(offset)
+        if not getattr(self.emitter, "typed_local_names", False):
+            return super().slot_hint(offset)
+        held = self.slot_holds(offset)
+        if held is not None:
+            return self.slot_name_of(held)
+        found = super().slot_hint(offset)
+        if found is not None and found.startswith("saved_"):
+            held = self.held_name(found[len("saved_"):])
+            if held is not None:
+                return self.slot_name_of(held)
+        return found
+
+    def slot_name_of(self, held):
+        """'held', numbered where a variable of the function has it, or a parameter or a result of it does (one
+        nothing reads has no variable, so vars.unused does not know it)."""
+        taken = {self.emitter.param_name(self.entry, value) for value in self.params + self.results}
+        name = self.vars.unused(held)
+        while name in taken:
+            name = self.vars.unused(held)
+        return name
+
+    def held_name(self, name):
+        """'name' without its number, as a stack slot that holds that variable takes it: None for one that says
+        only where a value was (a register, an argument's or a slot's place, a temporary) or nothing."""
+        if name is None or not name.isidentifier():
+            return None
+        base = re.sub(r"(?:_\d+)+$", "", name)
+        if PLACE_NAME.fullmatch(base):
+            return None
+        return self.typed_name(base)
+
+    def value_word(self, statement, value):
+        """What a value stored into a slot says it is: the variable it copies (held_name), or the field it is
+        read whole from, through a temporary too; None otherwise."""
+        while isinstance(value, ir.Op) and value.name in ("zext", "fits", "trunc", "sext", "f.from32", "f.from64"):
+            value = value.args[0]
+        if isinstance(value, ir.Temp):
+            if not hasattr(self, "_set_temps"):
+                self._set_temps = {one.temp.name: (one, one.value) for block in self.function.blocks.values()
+                                   for one in block.statements if isinstance(one, ir.SetTemp)}
+            found = self._set_temps.get(value.name)
+            return self.value_word(*found) if found is not None else None
+        if isinstance(value, ir.Reg):
+            return self.held_name(self.register_read(value)[0]) if value.bits == 32 else None
+        if isinstance(value, ir.Load):
+            hit = self.typed_hit(id(value))
+            found = self.emitter.guest.inside(hit[0], hit[1]) if hit is not None else None
+            if found is None:
+                return None
+            _, offset, name, kind, count, within = found
+            width = TYPE_BYTES.get(kind)
+            if within or count is not None or width is None or width * 8 != value.bits:
+                return None
+            return self.typed_name(name)
+        return None
+
+    def slot_holds(self, offset):
+        """A name for a stack slot from what it holds, by the rules that name a register's variable
+        (named_by): the field every value of it is read from, or the variable every one is a copy of; the
+        structure the accesses through it are of; the one name of the variables it is read back into (those
+        its reads pass it as, among them). None where no rule has one. A slot worked out from itself (a
+        counter, a walk) takes none from the last two."""
+        stores = self.slot_stores(offset)
+        if not stores:
+            return None
+        words = {self.value_word(statement, statement.value) for statement in stores}
+        if len(words) == 1 and None not in words:
+            return words.pop()
+        if any(isinstance(node, ir.Stack) and node.offset == offset
+               for statement in stores for node in ir.walk(statement.value)):
+            return None
+        # (the accesses through a record's start, and its arrays' elements: structure_hint's)
+        hits = [hit for hit in getattr(self.emitter, "struct_hits", {}).get(self.entry, {}).values()
+                if len(hit) == 5 and not hit[3]]
+        hits += getattr(self.emitter, "indexed_hits", {}).get(self.entry, {}).values()
+        structs = {hit[0] for hit in hits if isinstance(hit[2], ir.Stack) and hit[2].offset == offset
+                   and hit[0] in self.emitter.guest.structs}
+        if structs:
+            struct = self.one_structure(structs)
+            return self.typed_name(snake_case(struct)) if struct else None
+        names, reads = set(), 0
+        for block in self.function.blocks.values():
+            for statement in block.statements + ([block.end] if block.end is not None else []):
+                found = sum(1 for expression in ir.statement_expressions(statement) for node in ir.walk(expression)
+                            if isinstance(node, ir.Stack) and node.offset == offset)
+                if not found:
+                    continue
+                value = statement.value if isinstance(statement, ir.SetReg) else None
+                while isinstance(value, ir.Op) and value.name in ("zext", "fits", "trunc", "sext"):
+                    value = value.args[0]
+                if found != 1 or not isinstance(value, ir.Stack):
+                    return None
+                reads += 1
+                names.add(self.held_name(self.vars.def_name(statement, statement.index)))
+        return names.pop() if reads and len(names) == 1 else None
 
     def call(self, statement):
         if statement.target is not None and statement.target in self.emitter.recompiled:
