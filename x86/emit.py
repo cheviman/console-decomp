@@ -1042,11 +1042,15 @@ class X86Writer(emit.FunctionWriter):
             # (decompile.py --hint-stats: webs and their mentions, by what named them, or why nothing did)
             mentions = len(items) + self.web_reads(variables).get(root, 0)
             kind = how if found is not None else "unnamed: " + self.unnamed_kind(variables, items)
+            mix = self.definition_kinds(variables, items) if found is None else ()
             if (root[2] if root[0] == "def" else root[1]) in FLOATS:
                 kind = "x87 " + kind
             with HINT_STATS_LOCK:
                 stats[kind, "webs"] += 1
                 stats[kind, "mentions"] += mentions
+                if len(mix) > 1:
+                    stats["mix: " + " + ".join(sorted(mix)), "webs"] += 1
+                    stats["mix: " + " + ".join(sorted(mix)), "mentions"] += mentions
         return found
 
     def named_by(self, variables, root, items, depth=0):
@@ -1058,7 +1062,9 @@ class X86Writer(emit.FunctionWriter):
                  ("structure", lambda: self.structure_hint(variables, root, items)),
                  ("typed value", lambda: self.def_hint(variables, items) if defs else None),
                  ("passed", lambda: self.passed_name(variables, root, items)),
-                 ("copy", lambda: self.copy_hint(variables, root, items, depth) if defs else None))
+                 ("copy", lambda: self.copy_hint(variables, root, items, depth) if defs else None),
+                 ("stored", lambda: self.stored_hint(variables, root, items) if defs else None),
+                 ("mixed", lambda: self.mixed_hint(variables, root, items, depth) if defs else None))
         for how, rule in rules:
             name = rule()
             if name is not None:
@@ -1114,8 +1120,153 @@ class X86Writer(emit.FunctionWriter):
             return variables.entry_names.get(register)
         return variables.chosen_name(register, theirs) or self.named_by(variables, source, theirs, depth + 1)[0]
 
+    def stored_hint(self, variables, root, items):
+        """The name of the named place the values of a web are written to: a variable symbols.txt names
+        (recon_light_effect_scene) or a named field of a typed record (shot_object). Each value is stored there
+        whole (a store of the web's width, the value as it is; a float rounded into the place) and none into
+        a place of another name; None otherwise. A web of constants alone is a register kept at one (a zero the
+        code stores, compares and passes): named only where those stores are all that reads it."""
+        if getattr(self.emitter, "guest", None) is None:
+            return None
+        register = root[2] if root[0] == "def" else root[1]
+        width = None if register in FLOATS else variables.width(register, items)
+        stores = self.named_stores(variables)
+        names, nodes, constant = set(), set(), True
+        for item in items:
+            if item[0] != "def":
+                return None
+            statement = variables.statement_of(item[1])
+            if isinstance(statement, ir.Call) and item[2] not in variables.new_values(statement) \
+                    and variables.passes_only(statement, item[2]):
+                continue    # (the call hands the register back as it was: its value is an earlier one)
+            found = [(node, name) for node, name, bits in stores.get(item, ()) if width is None or bits == width]
+            if not found:
+                return None
+            nodes.update(id(node) for node, _ in found)
+            names.update(name for _, name in found)
+            constant = constant and self.constant_definition(variables, item)
+        if len(names) != 1:
+            return None
+        if constant:
+            definitions = set(items)
+            if self.web_reads(variables).get(root, 0) != len(nodes) or any(
+                    reaching & definitions and self.really_reads(variables.statement_of(statement_id), index)
+                    for (statement_id, index), reaching in variables.implicit.items()
+                    if index == register):
+                return None
+        return self.typed_name(re.sub(r"_+", "_", snake_case(names.pop())))
+
+    def named_stores(self, variables):
+        """{definition: [(the Reg node, the place's name, the store's bits)]}, the stores of a register's value
+        as it is into a named place."""
+        if not hasattr(self, "_named_stores"):
+            self._named_stores = {}
+            for block in self.function.blocks.values():
+                for statement in block.statements:
+                    node = self.stored_register(statement)
+                    name = self.stored_place(statement) if node is not None else None
+                    if name is None:
+                        continue
+                    for definition in variables.uses.get(id(node), ()):
+                        self._named_stores.setdefault(definition, []).append((node, name, statement.bits))
+        return self._named_stores
+
+    @staticmethod
+    def stored_register(statement):
+        """The Reg node whose value a store writes as it is (rounded to a float, for an x87 register), or None."""
+        if not isinstance(statement, ir.Store):
+            return None
+        value = statement.value
+        if isinstance(value, ir.Op) and value.name in ("f.bits32", "f.bits64"):
+            value = value.args[0]
+            while isinstance(value, ir.Op) and value.name == "f.round32":
+                value = value.args[0]
+            return value if isinstance(value, ir.Reg) else None
+        while isinstance(value, ir.Op) and value.name in ("trunc", "fits", "zext") \
+                and value.bits >= statement.bits and value.args[0].bits >= statement.bits:
+            value = value.args[0]
+        return value if isinstance(value, ir.Reg) else None
+
+    def stored_place(self, statement):
+        """The name symbols.txt gives the place a store writes whole: a variable's, or a field's of a record
+        (through a pointer the typing knows, or in place in a variable or a table of them); None where it has
+        none, or the store is part of a field, or of an array."""
+        guest, key, bits = self.emitter.guest, id(statement), statement.bits
+        hit = self.typed_hit(key)
+        if hit is not None:
+            return self.place_field(hit[0], hit[1], bits)
+        if key in getattr(self.emitter, "struct_hits", {}).get(self.entry, {}) \
+                or key in getattr(self.emitter, "indexed_hits", {}).get(self.entry, {}):
+            return None     # (into a record through a pointer past its start, or an array's element)
+        if isinstance(statement.address, ir.Const):
+            address = statement.address.value & 0xFFFFFFFF
+            found = guest.containing(address)
+            if found is None:
+                return None
+            start, name, kind, count, size = found
+            if kind in guest.structs:
+                return self.place_field(kind, (address - start) % size, bits)
+            return name if address == start and count is None and size * 8 == bits else None
+        table = guest.indexed(statement.address)
+        if table is not None and table[1] in guest.structs:
+            return self.place_field(table[1], table[5], bits)
+        return None
+
+    def place_field(self, struct, inner, bits):
+        """The name of the field 'inner' bytes into a record of 'struct' that a store of 'bits' writes whole
+        (of a record in place in it, that one's field); None for a part of one, an array's element, or a field
+        symbols.txt knows by its offset alone (at_1C)."""
+        guest = self.emitter.guest
+        found = guest.inside(struct, inner)
+        for _ in range(8):
+            if found is None or not guest.embeds(found[3]):
+                break
+            found = guest.inside(found[3], found[5] % guest.unit(found[3]))
+        if found is None:
+            return None
+        _, _, name, kind, count, within = found
+        if within or count is not None or TYPE_BYTES.get(kind, 0) * 8 != bits or re.fullmatch(r"at_[0-9A-Fa-f]+", name):
+            return None
+        return name
+
+    def mixed_hint(self, variables, root, items, depth):
+        """A web of constants (a default, a sentinel: eax = 0 before the path that gives the value) and other
+        values takes the name the rules give the others alone (all of them again, named_by); None where it has
+        no constant or nothing but constants, or a constant that meets none of the others at a read (no other
+        value of the same thing: an argument's constant in the variable the call hands a result back in)."""
+        others = {item for item in items if not self.constant_definition(variables, item)}
+        if not others or len(others) == len(items):
+            return None
+        met = self.met_definitions(variables)
+        if any(item not in others and not met.get(item, set()) & others for item in items):
+            return None
+        return self.named_by(variables, root, [item for item in items if item in others], depth)[0]
+
+    def met_definitions(self, variables):
+        """{definition: the definitions that reach some read it reaches}, for the reads reached by several."""
+        if not hasattr(self, "_met"):
+            self._met = {}
+            reads = list(variables.uses.values())
+            reads += [reaching for (statement_id, index), reaching in variables.implicit.items()
+                      if len(reaching) > 1 and self.really_reads(variables.statement_of(statement_id), index)]
+            for reaching in reads:
+                if len(reaching) > 1:
+                    for definition in reaching:
+                        self._met.setdefault(definition, set()).update(reaching)
+        return self._met
+
+    def constant_definition(self, variables, item):
+        """Whether the definition sets its register to a constant, whole."""
+        statement = variables.statement_of(item[1]) if item[0] == "def" else None
+        if not isinstance(statement, ir.SetReg) or emit.partial_keeps(statement):
+            return False
+        value = statement.value
+        while isinstance(value, ir.Op) and value.name in ("zext", "fits", "trunc", "sext", "f.from32", "f.from64"):
+            value = value.args[0]
+        return isinstance(value, ir.Const)
+
     def web_reads(self, variables):
-        """{web root: reads of its values}, for hint_stats."""
+        """{web root: reads of its values}, for hint_stats and stored_hint."""
         if not hasattr(self, "_web_reads"):
             self._web_reads = {}
             for definitions in variables.uses.values():
@@ -1125,6 +1276,11 @@ class X86Writer(emit.FunctionWriter):
 
     def unnamed_kind(self, variables, items):
         """What a web no rule named holds, for hint_stats: the one kind its definitions are, or 'several'."""
+        kinds = self.definition_kinds(variables, items)
+        return next(iter(kinds)) if len(kinds) == 1 else "several of those"
+
+    def definition_kinds(self, variables, items):
+        """The kinds of value the definitions of a web are, for hint_stats."""
         kinds = set()
         for item in items:
             statement = variables.statement_of(item[1]) if item[0] == "def" else None
@@ -1151,7 +1307,7 @@ class X86Writer(emit.FunctionWriter):
                               else "a read of memory the typing does not know")
                 else:
                     kinds.add("a value the code works out")
-        return next(iter(kinds)) if len(kinds) == 1 else "several of those"
+        return kinds
 
     def typed_hit(self, key):
         """The typing's note of an access by id, when it reaches a record from its start (the accesses
