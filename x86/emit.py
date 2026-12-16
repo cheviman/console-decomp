@@ -1563,7 +1563,8 @@ class X86Writer(emit.FunctionWriter):
         through them that the typing noted says the same, or the most derived of those that extend one
         another; None when two structures are read through it, when a value of the web is worked out
         from the web itself (a pointer that walks its record, esi += 4, is no record: the walk keeps its own),
-        or when the web also holds something else (holds_other: a register used again for another value)."""
+        or when the web also holds something else (holds_other, of every value of the web, also when the rule is
+        asked about some of them: mixed_hint; a register used again for another value)."""
         for item in items:
             statement = variables.statement_of(item[1]) if item[0] == "def" else None
             if isinstance(statement, ir.SetReg) and isinstance(statement.value, ir.Op) \
@@ -1582,7 +1583,7 @@ class X86Writer(emit.FunctionWriter):
                         for definition in variables.uses.get(id(hit[2]), ()):
                             self._through.setdefault(variables.webs.find(definition), set()).add(hit[0])
         struct = self.one_structure(self._through.get(root, set()))
-        if not struct or self.holds_other(variables, items, struct):
+        if not struct or self.holds_other(variables, self.web_items(variables, root), struct):
             return None
         return self.typed_name(snake_case(struct))
 
