@@ -2,9 +2,9 @@
  *    Name:        hardware.c
  *    Description: the Neo Geo Pocket Color's side of ngp/hardware.h: each call is the bytes on the console's bus,
  *                 or in the BIOS's work area, that the program's own code wrote and read
- *    Version:     0.1.0
+ *    Version:     0.2.0
  *    Created:     14-12-2026
- *    Modified:    14-12-2026
+ *    Modified:    16-12-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -219,6 +219,52 @@ void irq_restore(uint32_t state)
 {
 	sr_rest = state;                                 /* POP SR */
 	ngp_sr_written();
+}
+
+void irq_level_set(uint32_t level)
+{
+	sr_rest = (sr_rest & 0x8FFFu) | ((level & 7u) << 12);   /* the SR's level (IFF) */
+	ngp_ei(level);
+}
+
+void bank_select(uint32_t bank)
+{
+	sr_rest = (sr_rest & ~0x700u) | ((bank & 7u) << 8);   /* the SR's RFP */
+}
+
+uint32_t stack_pointer(void)
+{
+	return memory_sp;
+}
+
+void stack_pointer_set(uint32_t place)
+{
+	memory_sp = place;
+}
+
+void stack_push16(uint32_t value)
+{
+	memory_sp = memory_sp - 2u;
+	ngp_write16(memory_sp, value);
+}
+
+void stack_push32(uint32_t value)
+{
+	memory_sp = memory_sp - 4u;
+	ngp_write32(memory_sp, value);
+}
+
+uint32_t stack_pop32(void)
+{
+	const uint32_t value = ngp_read32(memory_sp);
+
+	memory_sp = memory_sp + 4u;
+	return value;
+}
+
+void stack_drop(uint32_t bytes)
+{
+	memory_sp = memory_sp + bytes;
 }
 
 void system_call_begin(void)

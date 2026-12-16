@@ -113,7 +113,9 @@ extern const size_t game_table_count;
    NAME_ADDRESS, a register's name, a variable's NAME_ADDRESS), as wide as the BIOS has it. data_at (so DATA8..32 and
    TABLE8..32) and the board's reads of the BIOS's space serve a byte inside one of them from it, little-endian, built
    once; every other byte of the BIOS's space is no program's data. 'size' is the width of an element in bytes (1, 2 or
-   4), 'values' the array of that many bits' integers. A game that has none defines none (a weak default of 0) */
+   4), 'values' the array of that many bits' integers. A table of routines (the vectors, the system calls) has instead
+   'routines': each element the number of a row of ngp_game_code, whose address is the element's value (the row of a
+   BIOS entry the C has no function for has none). A game that has none defines none (a weak default of 0) */
 typedef struct
 {
 	const char *name;
@@ -121,6 +123,7 @@ typedef struct
 	unsigned size;
 	size_t count;
 	const void *values;
+	const uint16_t *routines;                    /* or NULL: 'values' */
 } ngp_code_table;
 
 extern const ngp_code_table ngp_code_tables[];

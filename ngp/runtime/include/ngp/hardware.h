@@ -3,9 +3,9 @@
  *    Description: the console's hardware as a Neo Geo Pocket Color game's decompiled C reaches it: what the
  *                 functions that do the game's work call. This is the interface; src/hardware.c is the Pocket's
  *                 side of it, and a port to another machine writes its own
- *    Version:     0.1.0
+ *    Version:     0.2.0
  *    Created:     14-12-2026
- *    Modified:    14-12-2026
+ *    Modified:    16-12-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -103,6 +103,24 @@ void irq_restore(uint32_t state);
 void system_call_begin(void);
 void system_call_end(void);
 void frame_wait(void);                           /* the program waits, and the time passes */
+/* The level of an EI other than irq_off's 7 and irq_on's 0 (the BIOS's routines unmask the interrupts above 'level'),
+   and the pending ones taken after the next instruction, as irq_off and irq_on do */
+void irq_level_set(uint32_t level);
+
+/* ---- the CPU ---- */
+
+/* The register bank the code runs in (the SR's RFP: the BIOS's routines take bank 3, the program bank 0). The C has
+   no banks: a bank's registers are variables of the C, and the bank is the Pocket's state, which irq_save keeps */
+void bank_select(uint32_t bank);
+/* The stack the program keeps in the work RAM (the CPU's XSP; the C's own variables are not on it): where it is, put
+   somewhere else (the entry, an object's end, the restart), and the values the code pushes and pops there for itself
+   or hands to the routine it goes to. A drop gives up what was pushed with nothing read */
+uint32_t stack_pointer(void);
+void stack_pointer_set(uint32_t place);
+void stack_push16(uint32_t value);
+void stack_push32(uint32_t value);
+uint32_t stack_pop32(void);
+void stack_drop(uint32_t bytes);
 
 #ifdef __cplusplus
 }

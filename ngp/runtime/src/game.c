@@ -114,12 +114,12 @@ static const uint8_t no_data = 0;
    the first time a read is inside it. A game with none has the weak default of no table (or, with MSVC, the one the
    linker puts in its place): the runtime's tests */
 #if defined(_MSC_VER)
-const ngp_code_table ngp_no_code_tables[1] = { { NULL, 0, 0, 0, NULL } };
+const ngp_code_table ngp_no_code_tables[1] = { { NULL, 0, 0, 0, NULL, NULL } };
 const size_t ngp_no_code_table_count = 0;
 #pragma comment(linker, "/alternatename:ngp_code_tables=ngp_no_code_tables")
 #pragma comment(linker, "/alternatename:ngp_code_table_count=ngp_no_code_table_count")
 #elif defined(__GNUC__)
-__attribute__((weak)) const ngp_code_table ngp_code_tables[1] = { { NULL, 0, 0, 0, NULL } };
+__attribute__((weak)) const ngp_code_table ngp_code_tables[1] = { { NULL, 0, 0, 0, NULL, NULL } };
 __attribute__((weak)) const size_t ngp_code_table_count = 0;
 #endif
 
@@ -150,7 +150,8 @@ static const uint8_t *code_table_at(uint32_t address)
 			}
 			for (size_t element = 0; element < table->count; element++)
 			{
-				const uint32_t value = table->size == 4 ? ((const uint32_t *)table->values)[element]
+				const uint32_t value = table->routines ? ngp_game_code[table->routines[element]].address
+					: table->size == 4 ? ((const uint32_t *)table->values)[element]
 					: table->size == 2 ? ((const uint16_t *)table->values)[element] : ((const uint8_t *)table->values)[element];
 
 				for (unsigned byte = 0; byte < table->size; byte++)
