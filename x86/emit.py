@@ -33,7 +33,7 @@ from decompiler import cprint, emit, structure
 from decompiler.stack import MEMORY_SP
 from v60 import ir
 
-from . import frame_view
+from . import frame_view, worked_out
 from .profile import ARG0, ARGUMENTS, EAX, FLOAT0, FLOATS, FRAME
 
 
@@ -1068,6 +1068,15 @@ class X86Writer(emit.FunctionWriter):
                  ("copy", lambda: self.copy_hint(variables, root, items, depth) if defs else None),
                  ("stored", lambda: self.stored_hint(variables, root, items) if defs else None),
                  ("result", lambda: self.result_hint(variables, items)),
+                 ("loop counter", lambda: self.worked(variables).counter_name(root, items) if defs else None),
+                 ("walking pointer", lambda: self.worked(variables).walker_name(root, items) if defs else None),
+                 ("index", lambda: self.worked(variables).index_name(root) if defs else None),
+                 ("field address", lambda: self.worked(variables).field_address_name(root, items) if defs else None),
+                 ("element address",
+                  lambda: self.worked(variables).element_address_name(root, items) if defs else None),
+                 ("element offset",
+                  lambda: self.worked(variables).element_offset_name(root, items) if defs else None),
+                 ("field bits", lambda: self.worked(variables).field_bits_name(root, items) if defs else None),
                  ("mixed", lambda: self.mixed_hint(variables, root, items, depth) if defs else None))
         for how, rule in rules:
             name = rule()
@@ -1310,7 +1319,10 @@ class X86Writer(emit.FunctionWriter):
     def unnamed_kind(self, variables, items):
         """What a web no rule named holds, for hint_stats: the one kind its definitions are, or 'several'."""
         kinds = self.definition_kinds(variables, items)
-        return next(iter(kinds)) if len(kinds) == 1 else "several of those"
+        found = next(iter(kinds)) if len(kinds) == 1 else "several of those"
+        if "a value the code works out" in kinds:    # (split by what the value is: worked_out.WorkedOut.kind)
+            found += ": " + self.worked(variables).kind(variables.webs.find(items[0]), items)
+        return found
 
     def definition_kinds(self, variables, items):
         """The kinds of value the definitions of a web are, for hint_stats."""
@@ -1341,6 +1353,12 @@ class X86Writer(emit.FunctionWriter):
                 else:
                     kinds.add("a value the code works out")
         return kinds
+
+    def worked(self, variables):
+        """The facts of the function the rules for worked-out values read (worked_out.py), made once."""
+        if not hasattr(self, "_worked"):
+            self._worked = worked_out.WorkedOut(self, variables, snake_case)
+        return self._worked
 
     def typed_hit(self, key):
         """The typing's note of an access by id, when it reaches a record from its start (the accesses
