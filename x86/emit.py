@@ -33,7 +33,7 @@ from decompiler import cprint, emit, structure
 from decompiler.stack import MEMORY_SP
 from v60 import ir
 
-from . import frame_view
+from . import frame_view, worked_out
 from .profile import ARG0, ARGUMENTS, EAX, FLOAT0, FLOATS, FRAME
 
 
@@ -1058,7 +1058,16 @@ class X86Writer(emit.FunctionWriter):
                  ("structure", lambda: self.structure_hint(variables, root, items)),
                  ("typed value", lambda: self.def_hint(variables, items) if defs else None),
                  ("passed", lambda: self.passed_name(variables, root, items)),
-                 ("copy", lambda: self.copy_hint(variables, root, items, depth) if defs else None))
+                 ("copy", lambda: self.copy_hint(variables, root, items, depth) if defs else None),
+                 ("loop counter", lambda: self.worked(variables).counter_name(root, items) if defs else None),
+                 ("walking pointer", lambda: self.worked(variables).walker_name(root, items) if defs else None),
+                 ("index", lambda: self.worked(variables).index_name(root) if defs else None),
+                 ("field address", lambda: self.worked(variables).field_address_name(root, items) if defs else None),
+                 ("element address",
+                  lambda: self.worked(variables).element_address_name(root, items) if defs else None),
+                 ("element offset",
+                  lambda: self.worked(variables).element_offset_name(root, items) if defs else None),
+                 ("field bits", lambda: self.worked(variables).field_bits_name(root, items) if defs else None))
         for how, rule in rules:
             name = rule()
             if name is not None:
@@ -1151,7 +1160,16 @@ class X86Writer(emit.FunctionWriter):
                               else "a read of memory the typing does not know")
                 else:
                     kinds.add("a value the code works out")
-        return next(iter(kinds)) if len(kinds) == 1 else "several of those"
+        found = next(iter(kinds)) if len(kinds) == 1 else "several of those"
+        if "a value the code works out" in kinds:    # (split by what the value is: worked_out.WorkedOut.kind)
+            found += ": " + self.worked(variables).kind(variables.webs.find(items[0]), items)
+        return found
+
+    def worked(self, variables):
+        """The facts of the function the rules for worked-out values read (worked_out.py), made once."""
+        if not hasattr(self, "_worked"):
+            self._worked = worked_out.WorkedOut(self, variables, snake_case)
+        return self._worked
 
     def typed_hit(self, key):
         """The typing's note of an access by id, when it reaches a record from its start (the accesses
