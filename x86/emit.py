@@ -3,9 +3,9 @@
 """
 Name:        emit.py
 Description: writes the game's functions as C, through the decompiler's writer
-Version:     0.5.1
+Version:     0.6.0
 Created:     26-10-2026
-Modified:    08-12-2026
+Modified:    16-12-2026
 Author:      Sebastian Toyos
 
 The decompiler's FunctionWriter does the work (tools/core/decompiler/emit.py); this gives it the Xbox's
@@ -179,6 +179,11 @@ INTEGER_TYPES = {"u8": (8, False), "s8": (8, True), "u16": (16, False), "s16": (
                  "u32": (32, False), "s32": (32, True)}
 INTEGER_BITS = (8, 16, 32)    # the widths MEM8, MEM16 and MEM32 read
 TYPE_BYTES = {"u8": 1, "s8": 1, "u16": 2, "s16": 2, "u32": 4, "s32": 4, "f32": 4, "f64": 8, "char": 1}
+# the operations that leave a value what it was, for what names it
+WRAPPERS = ("zext", "fits", "trunc", "sext", "f.from32", "f.from64", "f.bits32", "f.bits64")
+# the names that say a place and nothing else: no name for a member of a frame
+PLACE_NAME = re.compile(r"(?:p_)?(?:eax|ebx|ecx|edx|esi|edi|ebp|f[0-7]|t\d+|arg\d+|stack(?:_[0-9A-F]+)?)(?:_\d+)?$"
+                        r"|(?:saved|at|gap)_|(?:local|frame)$")
 
 
 class GuestNames:
@@ -933,7 +938,154 @@ class X86Writer(emit.FunctionWriter):
     def write(self):
         # the marks of the float reads out (float_rejects looks at them in self.written, which keeps them),
         # then the guest frame as typed members
-        return frame_view.typed(super().write().replace(FLOAT_READ, ""))
+        text = super().write().replace(FLOAT_READ, "")
+        if getattr(self.function, "guest_frame", None) is None or frame_view.SETS not in text:
+            return text
+        names, notes = self.frame_names(self.vars)
+        return frame_view.typed(text, names, notes)
+
+    # ---- the guest frame's members, named by what the function stores in them ----
+
+    def frame_facts(self):
+        if not hasattr(self, "_frame_facts"):
+            self._frame_facts = frame_view.facts(self.function) \
+                if getattr(self.function, "guest_frame", None) is not None else frame_view.Facts()
+        return self._frame_facts
+
+    def frame_names(self, variables):
+        """({offset: (name, element or None)}, {offset: what it holds}) of the frame's members: the names
+        frame_member gives, but the elements of an array field only where its first ones are kept side by side
+        (a vector, position[3]); what the typing says each points at, for its comment."""
+        offsets = sorted(self.frame_facts().stores.keys() | self.frame_facts().loads.keys())
+        names = {}
+        for offset in offsets:
+            found = self.frame_member(variables, offset)
+            if found is not None:
+                names[offset] = found
+        for offset, (name, element) in list(names.items()):
+            if element is None:
+                continue
+            start = offset - 4 * element
+            if names.get(start) != (name, 0) or names.get(start + 4) != (name, 1) \
+                    or any(names.get(start + 4 * number) != (name, number) for number in range(2, element)):
+                del names[offset]
+        notes = {}
+        for offset, (holds, struct, inner) in getattr(self.emitter, "frame_kinds", {}).get(self.entry, {}).items():
+            if holds == "handle":
+                notes[offset] = "the handle of %s %s" % ("an" if struct[0] in "AEIOU" else "a", struct)
+            else:
+                notes[offset] = "%s *" % struct if not inner else "into %s, at 0x%X" % (struct, inner)
+        return names, notes
+
+    def frame_member(self, variables, offset, depth=0):
+        """(name, element of an array field or None) for what is kept at 'offset' of the frame, or None. It
+        takes one only where the function reads what it stored there and hands its address to nothing
+        (frame_view.Facts.private), and every
+        store is the same kind of value: by the rules of a local's name (named_by), each value stored
+        giving the same name, or the same structure as the typing has it (frame_kinds); where its one store
+        says nothing, what the calls it is handed to call it (passed_name: of more stores that say nothing,
+        a slot used again, nothing says they are one kind). A constant 0 or -1 (no record, no handle) says
+        nothing and is let by."""
+        if not hasattr(self, "_members"):
+            self._members = {}
+        if offset in self._members:
+            return self._members[offset]
+        facts = self.frame_facts()
+        if not getattr(self.emitter, "typed_local_names", False) or not facts.private(offset) or depth > 3:
+            return None
+        self._members[offset] = None    # (a member stored from itself, or from one loaded from it: no name)
+        found, other = set(), False
+        for statement in facts.stores.get(offset, ()):
+            value = statement.value
+            while isinstance(value, ir.Op) and value.name in WRAPPERS:
+                value = value.args[0]
+            if isinstance(value, ir.Const):
+                if value.value & 0xFFFFFFFF not in (0, 0xFFFFFFFF, 0x80000000):
+                    other = True
+                continue
+            found.add(self.stored_name(variables, value, depth))
+        name = None
+        if not other and len(found) == 1:
+            name = next(iter(found))
+        if name is None and not other:
+            kind = getattr(self.emitter, "frame_kinds", {}).get(self.entry, {}).get(offset)
+            if kind is not None and not (kind[0] == "pointer" and kind[2]):
+                name = snake_case(kind[1]) + ("_handle" if kind[0] == "handle" else ""), None
+            elif found == {None} and len(facts.stores[offset]) == 1:
+                passed = self.member_passed(variables, offset)
+                name = (passed, None) if passed is not None else None
+        if name is not None:
+            text = None if PLACE_NAME.match(name[0]) else self.typed_name(name[0])
+            name = (text, name[1]) if text is not None else None
+        self._members[offset] = name
+        return name
+
+    def stored_name(self, variables, value, depth):
+        """(name, element) of a value stored in the frame: the field or member it is read from, or the name
+        the variable it is has or would have; None where neither says."""
+        if isinstance(value, ir.Load):
+            return self.loaded_name(variables, value, depth)
+        if not isinstance(value, ir.Reg):
+            return None
+        sources = {variables.webs.find(definition) for definition in variables.uses.get(id(value), ())}
+        if len(sources) != 1:
+            return None
+        root = sources.pop()
+        items = self.web_items(variables, root)
+        register = root[2] if root[0] == "def" else root[1]
+        if ("entry", register) in items and register in variables.entry_registers:
+            name = variables.entry_names.get(register)
+            return (name, None) if name is not None else None
+        name = variables.chosen_name(register, items) or self.named_by(variables, root, items, depth + 1)[0]
+        if name is not None:
+            return name, None
+        if len(items) == 1 and items[0][0] == "def":    # (an element of an array field, in a register)
+            statement = variables.statement_of(items[0][1])
+            if isinstance(statement, ir.SetReg):
+                read = statement.value
+                while isinstance(read, ir.Op) and read.name in WRAPPERS:
+                    read = read.args[0]
+                if isinstance(read, ir.Load):
+                    return self.loaded_name(variables, read, depth)
+        return None
+
+    def loaded_name(self, variables, load, depth):
+        """(name, element) of what a load reads: a member of the frame, a field of a structure, or an
+        element of a field that is an array of values."""
+        where = frame_view.over_frame(load.address)
+        if where is not None:
+            return None if where[1] else self.frame_member(variables, where[0], depth + 1)
+        hit = self.typed_hit(id(load))
+        found = self.emitter.guest.inside(hit[0], hit[1]) if hit is not None else None
+        if found is None:
+            return None
+        _, offset, name, kind, count, within = found
+        width = TYPE_BYTES.get(kind)
+        if width is None or width * 8 != load.bits:
+            return None
+        if count is None:
+            return (name, None) if not within else None
+        return (name, within // width) if not within % width else None
+
+    def member_passed(self, variables, offset):
+        """What the calls the member at 'offset' is handed to call it, when every variable it is loaded
+        into is passed so; None otherwise."""
+        found = set()
+        for statement in self.frame_facts().loads.get(offset, ()):
+            if not isinstance(statement, ir.SetReg):
+                return None
+            root = variables.webs.find(("def", id(statement), statement.index))
+            items = self.web_items(variables, root)
+            found.add(self.passed_name(variables, root, items) if items else None)
+        return found.pop() if len(found) == 1 else None
+
+    def web_items(self, variables, root):
+        """The definitions of the web 'root'."""
+        if not hasattr(self, "_web_items"):
+            self._web_items = {}
+            for item in list(variables.webs.parent):
+                self._web_items.setdefault(variables.webs.find(item), []).append(item)
+        return self._web_items.get(root, [])
 
     def struct_record(self, key):
         """(structure, C of the record's guest address, offset in it) for an access through a pointer to the
@@ -1104,11 +1256,7 @@ class X86Writer(emit.FunctionWriter):
         if len(sources) != 1 or root in sources:
             return None
         source = sources.pop()
-        if not hasattr(self, "_web_items"):
-            self._web_items = {}
-            for item in list(variables.webs.parent):
-                self._web_items.setdefault(variables.webs.find(item), []).append(item)
-        theirs = self._web_items[source]
+        theirs = self.web_items(variables, source)
         register = source[2] if source[0] == "def" else source[1]
         if ("entry", register) in theirs and register in variables.entry_registers:
             return variables.entry_names.get(register)
@@ -1165,7 +1313,8 @@ class X86Writer(emit.FunctionWriter):
     def field_hint(self, variables, items):
         """The name of the field every value of a web is read whole from (a load of the field's width, taken
         as a float where the x87 loads it), when they all are the same field of one structure and the field
-        is no array, no record in place; None otherwise."""
+        is no array, no record in place; a named member of the guest frame counts as a field. None
+        otherwise."""
         guest = self.emitter.guest
         sources = set()
         for item in items:
@@ -1175,6 +1324,13 @@ class X86Writer(emit.FunctionWriter):
             value = statement.value
             while isinstance(value, ir.Op) and value.name in ("zext", "fits", "trunc", "sext", "f.from32", "f.from64"):
                 value = value.args[0]
+            where = frame_view.over_frame(value.address) if isinstance(value, ir.Load) else None
+            if where is not None and not where[1]:
+                member = self.frame_member(variables, where[0])
+                if member is None or member[1] is not None:
+                    return None
+                sources.add(member[0])
+                continue
             hit = self.typed_hit(id(value)) if isinstance(value, ir.Load) else None
             found = guest.inside(hit[0], hit[1]) if hit is not None else None
             if found is None:
