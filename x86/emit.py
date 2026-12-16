@@ -1058,12 +1058,42 @@ class X86Writer(emit.FunctionWriter):
                  ("structure", lambda: self.structure_hint(variables, root, items)),
                  ("typed value", lambda: self.def_hint(variables, items) if defs else None),
                  ("passed", lambda: self.passed_name(variables, root, items)),
-                 ("copy", lambda: self.copy_hint(variables, root, items, depth) if defs else None))
+                 ("copy", lambda: self.copy_hint(variables, root, items, depth) if defs else None),
+                 ("result", lambda: self.result_hint(variables, items)))
         for how, rule in rules:
             name = rule()
             if name is not None:
                 return name, how
         return None, None
+
+    def result_hint(self, variables, items):
+        """The name of a web whose every value is what calls hand back, in the return register or through a
+        pointer (&ecx): what symbols.txt calls that value of the callee (ret ... =NAME; the emitter's
+        value_names, by the callee's name, so that no function's C depends on another's being written
+        first). None unless every definition gives the same name; a call that only hands the register back
+        as it was does not count."""
+        named = getattr(self.emitter, "value_names", None)
+        if not named:
+            return None
+        found = set()
+        for item in items:
+            if item[0] != "def":
+                return None
+            statement = variables.statement_of(item[1])
+            if isinstance(statement, ir.TailCall):
+                targets = [statement.target]
+            elif isinstance(statement, ir.Call) and statement.slot is None:
+                if item[2] not in variables.new_values(statement) and variables.passes_only(statement, item[2]):
+                    continue    # (the call hands the register back as it was: its value is an earlier one)
+                targets = [statement.target] if statement.target is not None else list(statement.choices)
+            else:
+                return None
+            for target in targets:
+                target = self.emitter.resolve(target & 0xFFFFFF, getattr(statement, "entry", None))[0]
+                found.add(named.get((self.emitter.names.get(target), item[2])))
+        if len(found) != 1 or None in found:
+            return None
+        return self.emitter.local_name(found.pop())
 
     def def_hint(self, variables, items):
         """The structure every value of a web is a pointer to, or a handle of, as the typing leaves it where
