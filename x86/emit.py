@@ -1561,8 +1561,9 @@ class X86Writer(emit.FunctionWriter):
     def structure_hint(self, variables, root, items):
         """The structure a web's values point at, as a name (EntitySpec: entity_spec), when every access
         through them that the typing noted says the same, or the most derived of those that extend one
-        another; None when two structures are read through it, or when a value of the web is worked out
-        from the web itself (a pointer that walks its record, esi += 4, is no record: the walk keeps its own)."""
+        another; None when two structures are read through it, when a value of the web is worked out
+        from the web itself (a pointer that walks its record, esi += 4, is no record: the walk keeps its own),
+        or when the web also holds something else (holds_other: a register used again for another value)."""
         for item in items:
             statement = variables.statement_of(item[1]) if item[0] == "def" else None
             if isinstance(statement, ir.SetReg) and isinstance(statement.value, ir.Op) \
@@ -1581,7 +1582,33 @@ class X86Writer(emit.FunctionWriter):
                         for definition in variables.uses.get(id(hit[2]), ()):
                             self._through.setdefault(variables.webs.find(definition), set()).add(hit[0])
         struct = self.one_structure(self._through.get(root, set()))
-        return self.typed_name(snake_case(struct)) if struct else None
+        if not struct or self.holds_other(variables, items, struct):
+            return None
+        return self.typed_name(snake_case(struct))
+
+    def holds_other(self, variables, items, struct):
+        """Whether a value of the web is clearly no pointer to a 'struct': a number that is neither 0 nor -1,
+        or a value the typing has (def_kinds) as a handle, or as a pointer to a structure that neither
+        extends 'struct' nor is extended by it. The web is a register used for more than the record, and the
+        record's name would be wrong for the rest."""
+        kinds = getattr(self.emitter, "def_kinds", {}).get(self.entry, {})
+        for item in items:
+            if item[0] != "def":
+                continue
+            statement = variables.statement_of(item[1])
+            if isinstance(statement, ir.SetReg):
+                value = statement.value
+                while isinstance(value, ir.Op) and value.name in WRAPPERS:
+                    value = value.args[0]
+                if isinstance(value, ir.Const) and value.value & 0xFFFFFFFF not in (0, 0xFFFFFFFF):
+                    return True
+            kind = kinds.get(item[1], {}).get(item[2])
+            if kind is None or kind[1] not in self.emitter.guest.structs:
+                continue
+            if kind[0] == "handle" or kind[1] != struct and kind[1] not in self.bases_of(struct) \
+                    and struct not in self.bases_of(kind[1]):
+                return True
+        return False
 
     def updates(self, variables, root, value):
         """Whether the arithmetic 'value' works a register out from the web 'root' itself (esi + 4 where esi is
