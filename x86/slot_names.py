@@ -7,6 +7,7 @@ Version: 0.1
 import re
 import threading
 
+from decompiler import slot_webs
 from decompiler.stack import MEMORY_SP
 from v60 import ir
 
@@ -100,7 +101,7 @@ def read_kinds(writer, offset):
 
 def reasons(writer, offset):
     """The kinds of what a slot's stores write, as one key for --hint-stats."""
-    if own_argument(offset) is not None:
+    if own_argument(slot_webs.real(writer.function, offset)) is not None:
         prefix = "own argument's slot: "
     else:
         prefix = ""
