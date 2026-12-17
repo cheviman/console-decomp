@@ -36,6 +36,7 @@ from decompiler.function import Block, Function
 from v60 import ir
 
 from . import disassembler as dis
+from . import flag_joins
 from . import lift
 from . import x87
 from .profile import ECX, ESP
@@ -136,7 +137,8 @@ class Builder:
         itself (go): {address: instruction}. They read what a compare left, which a block cannot be handed,
         so each way in has to be a jump to it or running on from an instruction that does not branch."""
         found = {address: decoded.instructions[address] for address in leaders
-                 if decoded.instructions[address].mnemonic in ("fnstsw", "jp", "jnp") and address != decoded.entry}
+                 if (decoded.instructions[address].mnemonic in ("fnstsw", "jp", "jnp")
+                     or flag_joins.shared(decoded.instructions[address])) and address != decoded.entry}
         for other in decoded.instructions.values():
             if other.flow in (dis.FLOW_BRANCH, dis.FLOW_COMPUTED):
                 for target in other.targets:
@@ -162,6 +164,8 @@ class Builder:
             block.statements.extend(lifter.statements)
             return ir.Goto(target)
         condition = x87.branch_condition(shared.mnemonic[1:], self.state)
+        if condition is None and flag_joins.shared(shared):
+            condition = lift.condition(shared.mnemonic[1:])     # (flag_joins.py: the block's own flags)
         if condition is None:
             raise lift.Unsupported(f"condition {shared.mnemonic[1:]}")
         if shared.targets[0] not in decoded.instructions:

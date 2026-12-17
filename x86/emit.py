@@ -33,7 +33,7 @@ from decompiler import cprint, emit, structure
 from decompiler.stack import MEMORY_SP
 from v60 import ir
 
-from . import constant_reads, frame_view, slot_names, worked_out
+from . import constant_reads, frame_view, slot_names, worked_out, x87_names
 from .profile import ARG0, ARGUMENTS, EAX, FLOAT0, FLOATS, FRAME
 
 
@@ -1223,6 +1223,7 @@ class X86Writer(emit.FunctionWriter):
                  ("copy", lambda: self.copy_hint(variables, root, items, depth) if defs else None),
                  ("stored", lambda: self.stored_hint(variables, root, items) if defs else None),
                  ("result", lambda: self.result_hint(variables, items)),
+                 ("x87 place or copy", lambda: x87_names.hint(self, variables, root, items, depth) if defs else None),
                  ("loop counter", lambda: self.worked(variables).counter_name(root, items) if defs else None),
                  ("walking pointer", lambda: self.worked(variables).walker_name(root, items) if defs else None),
                  ("index", lambda: self.worked(variables).index_name(root) if defs else None),
@@ -1243,6 +1244,9 @@ class X86Writer(emit.FunctionWriter):
         """The field's name for the address of a record in place in a record (typed_locals.record_field_name)."""
         import typed_locals
         return typed_locals.record_field_name(self.worked(variables), root, items)
+
+    def names_at(self, statement, register):
+        return x87_names.names_at(self, statement, register, super().names_at(statement, register))
 
     def result_hint(self, variables, items):
         """The name of a web whose every value is what calls hand back, in the return register or through a
