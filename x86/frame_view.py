@@ -3,9 +3,9 @@
 """
 Name:        frame_view.py
 Description: the typed view of what a function keeps of its stack in memory
-Version:     0.2.0
+Version:     0.3.0
 Created:     09-12-2026
-Modified:    16-12-2026
+Modified:    17-12-2026
 Author:      Sebastian Toyos
 
 A function that hands on the address of a local keeps its frame in the guest's memory (arguments.guest_frame):
@@ -239,11 +239,12 @@ def members(types, taken, names={}):
     return found
 
 
-def named_members(types, taken, names):
+def named_members(types, taken, names, kept=frozenset()):
     """({offset: the member's name}, [(offset, type, count)]) of 'names' (the writer's, {offset: (name,
-    element or None)}): one whose address the function takes keeps its offset's name, and a name more than
-    one member would have takes _2, _3..."""
-    names = {offset: name for offset, name in names.items() if offset in types and offset not in taken}
+    element or None)}): one whose address the function takes keeps its offset's name (but those of 'kept',
+    named by what takes them: frame_records), and a name more than one member would have takes _2, _3..."""
+    names = {offset: name for offset, name in names.items()
+             if offset in types and (offset not in taken or offset in kept)}
     layout = members(types, taken, names)
     used, found = set(), {}
     for start, _, _ in layout:
@@ -275,22 +276,24 @@ def typedef(name, layout, names={}, notes={}):
     return "\n".join(lines) + "\n"
 
 
-def typed(text, names={}, notes={}):
+def typed(text, names={}, notes={}, kinds={}, kept=frozenset()):
     """'text', one function's C, with the constant accesses of its frame written as members of a struct.
     'names' {offset: (name, element or None)}: what the writer calls what is kept at an offset; 'notes'
-    {offset: what it holds}."""
+    {offset: what it holds}; 'kinds' {offset: type} and 'kept' (frame_records): the words of a block laid
+    out as one array, and the offsets named though their address is taken."""
     head, brace, body = text.partition("\n{\n")
     if not brace or SETS not in body:
         return text
     definition = re.search(r"^[^\n]*?\b(\w+)\([^\n]*\)\Z", head, re.M)
     if not definition or re.search(r"(?<![\w.>])local\b", definition.group(0) + body):
         return text
-    kinds = {}
+    retyped, kinds = kinds, {}
     for found in ACCESS.finditer(body):
         kinds.setdefault(int(found.group(2) or "0", 0), set()).add(found.group(1))
     types = {offset: member_type(set(used)) for offset, used in kinds.items()}
     if not types or None in types.values():
         return text
+    types.update(retyped)
     spans = sorted((offset, offset + SIZES[kind]) for offset, kind in types.items())
     if any(next_start < end for (_, end), (next_start, _) in zip(spans, spans[1:])):
         return text
@@ -298,7 +301,10 @@ def typed(text, names={}, notes={}):
     left = ACCESS.sub("M", body).replace(SETS, "")
     left = re.sub(r"(?m)^\tuint32_t [^\n]*;\n", "", left)    # (the declarations)
     taken = {int(found.group(1) or "0", 0) for found in USE.finditer(left)}
-    named, layout = named_members(types, taken, names)
+    # (an element named by what takes the block, past its first, goes on the array though its address is taken
+    # to index it: text_rows, frame + 8u + (row_index << 4))
+    named, layout = named_members(types, taken - {offset for offset in kept if names.get(offset, (0, 0))[1]},
+                                  names, kept)
     place = {}
     for start, kind, count in layout:
         for index in range(count):

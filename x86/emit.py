@@ -33,7 +33,7 @@ from decompiler import cprint, emit, structure
 from decompiler.stack import MEMORY_SP
 from v60 import ir
 
-from . import constant_reads, frame_view, slot_names, worked_out, x87_names
+from . import constant_reads, frame_records, frame_view, slot_names, worked_out, x87_names
 from .profile import ARG0, ARGUMENTS, EAX, FLOAT0, FLOATS, FRAME
 
 
@@ -947,7 +947,8 @@ class X86Writer(emit.FunctionWriter):
         if getattr(self.function, "guest_frame", None) is None or frame_view.SETS not in text:
             return text
         names, notes = self.frame_names(self.vars)
-        return frame_view.typed(text, names, notes)
+        text, names, kinds, kept = frame_records.names(self, text, names)    # (what takes their address)
+        return frame_view.typed(text, names, notes, kinds, kept)
 
     # ---- the guest frame's members, named by what the function stores in them ----
 
