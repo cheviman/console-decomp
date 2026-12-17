@@ -33,7 +33,7 @@ from decompiler import cprint, emit, structure
 from decompiler.stack import MEMORY_SP
 from v60 import ir
 
-from . import frame_view, worked_out
+from . import constant_reads, frame_view, worked_out
 from .profile import ARG0, ARGUMENTS, EAX, FLOAT0, FLOATS, FRAME
 
 
@@ -880,6 +880,8 @@ class X86Writer(emit.FunctionWriter):
         return word.removeprefix("saved_")
 
     def printed(self, statement):
+        if constant_reads.gone(self, statement):
+            return []    # (a constant only calls read, each as the literal: constant_reads.py)
         # a float variable's value never goes into a call: the call would convert the float to an integer
         planned = self.inline_plan.get(id(statement))
         if planned is not None and self.float_names \
@@ -1775,6 +1777,10 @@ class X86Writer(emit.FunctionWriter):
             return self.recompiled_call(end.target, None, tail=True) + self.copy_out() + [self.return_text()]
         return super().ending(end)
 
+    def implicit_value(self, index):
+        found = constant_reads.literal(self, self.current, index)
+        return found if found is not None else super().implicit_value(index)
+
     def register_input(self, index):
         """What the caller's register holds where the call reads it: its variable, or 0 when nothing has
         set it (as the core passes a register a function never sets)."""
@@ -1784,6 +1790,8 @@ class X86Writer(emit.FunctionWriter):
         if held is not None:
             return held     # (the value set for the call, put here)
         name = self.implicit_value(index)
+        if name == constant_reads.literal(self, self.current, index):
+            return name     # (a constant: constant_reads.py)
         declared = set(self.widths) | {self.emitter.param_name(self.entry, value) for value in self.params + self.results}
         return name if name in declared else "0u"
 
