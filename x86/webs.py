@@ -133,8 +133,7 @@ def returned_name(writer, variables, items):
     returned = writer.returned
     if returned is None or returned[0] != "r" or returned[1] != register or register in FLOATS:
         return None
-    if all(item[0] == "def" and isinstance(variables.statement_of(item[1]), ir.SetReg)
-           and isinstance(variables.statement_of(item[1]).value, ir.Const) for item in items):
+    if all(writer.constant_definition(variables, item) for item in items):
         return None    # (one that holds only constants: t-constants' fold writes them where they are read)
     if ("r", register) in {tuple(value[:2]) for value in writer.params}:
         name = variables.entry_names.get(register)
