@@ -32,7 +32,8 @@ is a handle, then EntityGetAI's result, then FlagsSetMask's, 432 uses):
   function's result). A web taken apart so holds each value in its own variable: every read still reads the
   definitions that reach it, and a register's old value is dead where a new one is written, so the C does the
   same with the variables apart. The call that hands a register back that nothing reads afterwards then
-  writes it in 'ignored'.
+  writes it in 'ignored'. The web that comes out takes the name a ret line gives it before the name of the
+  parameter it went in as (named_back): category = EntityHandleGetCategory(handle), not handle_2.
 - the web a return reads, in the register the C function returns, that none of the writer's rules names
   (returned_name): it is what the function hands back, and it takes the result's name (result), as the web
   that holds the value the function was entered with does where the two meet. The webs of one register never
@@ -100,6 +101,21 @@ def own_name(writer, statement, index, called):
         return True
     named = getattr(emitter, "value_names", None) or {}
     return all(named.get((emitter.names.get(target), index)) for target in called)
+
+
+def named_back(writer, variables, items):
+    """Whether a web starts where a call takes the register and hands it back as a new value (handed_anew) and
+    a ret line of what it calls names what comes back (result_hint): then that name, not the name of the
+    parameter the register went in as (passed_name: EntityHandleGetCategory's handle), is the web's, for the
+    web holds what comes out (category)."""
+    for item in items:
+        if item[0] != "def":
+            continue
+        statement = variables.statement_of(item[1])
+        if isinstance(statement, ir.Call) and item[2] in variables.call_info(statement)[0] \
+                and item[2] in variables.new_values(statement):
+            return writer.result_hint(variables, items) is not None
+    return False
 
 
 def returned_name(writer, variables, items):

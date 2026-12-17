@@ -1916,6 +1916,12 @@ class X86Writer(emit.FunctionWriter):
                     f"{self.stored(statement.value, statement.bits)};"]
         return super().statement(statement)
 
+    def passed_name(self, variables, root, items):
+        # (not for what a call hands back anew where a ret line names it: webs.py)
+        if webs.named_back(self, variables, items):
+            return None
+        return super().passed_name(variables, root, items)
+
     def fresh_outputs(self, statement):
         # (and a register a call takes and hands back as a new value: webs.py)
         return super().fresh_outputs(statement) | webs.handed_anew(self, statement)
