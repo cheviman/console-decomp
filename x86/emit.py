@@ -33,7 +33,7 @@ from decompiler import cprint, emit, structure
 from decompiler.stack import MEMORY_SP
 from v60 import ir
 
-from . import constant_reads, frame_view, worked_out
+from . import constant_reads, frame_view, slot_names, worked_out
 from .profile import ARG0, ARGUMENTS, EAX, FLOAT0, FLOATS, FRAME
 
 
@@ -1639,7 +1639,10 @@ class X86Writer(emit.FunctionWriter):
 
     def typed_name(self, name):
         """'name' for a local, unless something global takes it: a place symbols.txt names is a macro in C
-        (its name, NAME_VA and NAME_BITS), and so is each function and register; else None."""
+        (its name, NAME_VA and NAME_BITS), and so is each function and register; else None. A name that starts
+        saved_, as the core names a register kept on the stack, starts save_ instead (SavedGameSlot:
+        save_game_slot), as worked_out.py's do (slot_names.save_word)."""
+        name = slot_names.save_word(name) if getattr(self.emitter, "slot_rules", False) else name
         taken = getattr(self.emitter, "_guest_words", None)
         if taken is None:
             guest = self.emitter.guest
@@ -1680,6 +1683,9 @@ class X86Writer(emit.FunctionWriter):
         return self._store_keys
 
     def slot_hint(self, offset):
+        return slot_names.named(self, offset, self.held_slot_hint(offset))
+
+    def held_slot_hint(self, offset):
         """The name of what the slot holds (slot_holds), else the core's saved_NAME as NAME; none for a slot
         that holds an address of a guest frame (g_esp, g_esp + n: decompile.py, arguments.guest_frame): that is a
         local's address, not g_esp saved to be put back. Where decompile.py has not turned typed_local_names on,
