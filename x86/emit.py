@@ -1216,6 +1216,7 @@ class X86Writer(emit.FunctionWriter):
         variable it is a copy of."""
         defs = getattr(self.emitter, "typed_def_names", False)
         rules = (("field", lambda: self.field_hint(variables, items)),
+                 ("record field", lambda: self.record_field_hint(variables, root, items) if defs else None),
                  ("structure", lambda: self.structure_hint(variables, root, items)),
                  ("typed value", lambda: self.def_hint(variables, items) if defs else None),
                  ("passed", lambda: self.passed_name(variables, root, items)),
@@ -1237,6 +1238,11 @@ class X86Writer(emit.FunctionWriter):
             if name is not None:
                 return name, how
         return None, None
+
+    def record_field_hint(self, variables, root, items):
+        """The field's name for the address of a record in place in a record (typed_locals.record_field_name)."""
+        import typed_locals
+        return typed_locals.record_field_name(self.worked(variables), root, items)
 
     def result_hint(self, variables, items):
         """The name of a web whose every value is what calls hand back, in the return register or through a
@@ -1646,12 +1652,32 @@ class X86Writer(emit.FunctionWriter):
         found = self.struct_record(key)
         if found is not None and bits in INTEGER_BITS:
             text, signed = self.emitter.guest.field(found[0], found[1], found[2], bits)
+            if text.startswith("MEM") and key not in self.store_keys():
+                import typed_locals     # (a byte or a half of an integer field read: by the field's value)
+                narrow = typed_locals.narrow_read(self.emitter.guest, found[0], found[1], found[2], bits, INTEGER_TYPES)
+                text, signed = narrow if narrow is not None else (text, signed)
             return text, signed, True
         if found is None and bits in INTEGER_BITS:
             element = self.indexed_element(key, bits)
             if element is not None:
                 return element[0], element[1], True
         return super().memory(address, bits, key)
+
+    def narrow_store(self, statement):
+        """'FIELD op= constant;' for a store of a byte or a half of an integer field the typing found, or None
+        (typed_locals.narrow_store)."""
+        found = self.struct_record(id(statement)) if statement.bits in (8, 16) else None
+        if found is None:
+            return None
+        import typed_locals
+        return typed_locals.narrow_store(self.emitter.guest, found[0], found[1], found[2], statement, INTEGER_TYPES)
+
+    def store_keys(self):
+        """The ids of the function's stores (memory()'s key for a write, not a read)."""
+        if not hasattr(self, "_store_keys"):
+            self._store_keys = {id(statement) for block in self.function.blocks.values()
+                                for statement in block.statements if isinstance(statement, ir.Store)}
+        return self._store_keys
 
     def slot_hint(self, offset):
         """The name of what the slot holds (slot_holds), else the core's saved_NAME as NAME; none for a slot
@@ -1908,6 +1934,9 @@ class X86Writer(emit.FunctionWriter):
                     return [f"{place} = {self.expr(stored)};"]
             return super().statement(statement)     # a float or a double: MEMF(address) = value
         if isinstance(statement, ir.Store):
+            whole = self.narrow_store(statement)
+            if whole is not None:
+                return [whole]
             target = self.memory(statement.address, statement.bits, id(statement))
             if target is not None and target[2]:
                 return [self.assignment(target[0], statement, target[1])]
