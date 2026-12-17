@@ -503,6 +503,10 @@ class X86Names(emit.Names):
         return super().float_slot(node)
 
     def memory(self, load):
+        from . import named_places     # (a named place the C read by its address: named_places.py)
+        named = named_places.read(self.writer, load)
+        if named is not None:
+            return named
         found = super().memory(load)
         if found is not None:
             return found
@@ -527,6 +531,10 @@ class X86Printer(emit.Printer):
         self.names = X86Names(writer)
 
     def emit(self, node):
+        from . import named_places     # (a named double read whole: named_places.py)
+        named = named_places.double_read(self, node)
+        if named is not None:
+            return named
         guest = getattr(self.writer.emitter, "guest", None)
         if guest is not None and isinstance(node, ir.Op) and node.name == "add":
             # the address of a record of a table in place, from its index: Levels(level)
@@ -880,6 +888,10 @@ class X86Writer(emit.FunctionWriter):
         return word.removeprefix("saved_")
 
     def printed(self, statement):
+        from . import string_copies     # (a run of moves that copy a string: one copy, string_copies.py)
+        joined = string_copies.printed(self, statement)
+        if joined is not None:
+            return joined
         # a float variable's value never goes into a call: the call would convert the float to an integer
         planned = self.inline_plan.get(id(statement))
         if planned is not None and self.float_names \
@@ -1910,6 +1922,10 @@ class X86Writer(emit.FunctionWriter):
         return lines
 
     def statement(self, statement):
+        from . import named_places     # (a named place the C wrote by its address: named_places.py)
+        named = named_places.statement(self, statement)
+        if named is not None:
+            return named
         if getattr(self.emitter, "float_fields", False):
             self.current = statement    # (the registers it reads and sets are named by its webs)
             lines = self.float_statement(statement)
