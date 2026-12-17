@@ -35,6 +35,7 @@ whose drop is a guess, a jump through a pointer whose drop is not certain, a bra
 from decompiler.function import Block, Function
 from v60 import ir
 
+from . import carry_idioms
 from . import disassembler as dis
 from . import flag_joins
 from . import lift
@@ -202,6 +203,7 @@ class Builder:
                 current = Block(address)
                 function.blocks[address] = current
                 self.state = x87.State()
+                self.carry = carry_idioms.Known()
             current.addresses.append(address)
             before = len(current.statements)
             if address not in self.joins:      # (a "fnstsw" of joins_of's is done before it gets here)
@@ -321,8 +323,10 @@ class Builder:
                 raise lift.Unsupported(f"{instruction.mnemonic} {instruction.op_str}: {problem}")
             if not handled:
                 raise lift.Unsupported(f"{instruction.mnemonic} {instruction.op_str}")
+            carry_idioms.rewrite(lifter, instruction, self.carry)     # MSVC's carry idioms (carry_idioms.py)
             block.statements.extend(lifter.statements)
             return
+        self.carry.clear()
         if flow == dis.FLOW_BRANCH:
             code = instruction.mnemonic[1:]
             target = instruction.targets[0]
