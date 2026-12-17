@@ -123,7 +123,10 @@ def returned_name(writer, variables, items):
     rule named (see the module's notes): result, or what the function's result line calls it. Only for the
     register the C function returns, and where that is a parameter too only when symbols.txt calls the
     parameter a result (param AIChangeState eax result: the eax it is entered with, handed back where it does
-    nothing); a parameter with a name of its own is what came in, not what goes back. Not for an x87 result
+    nothing); a parameter with a name of its own is what came in, not what goes back. The result line's name only
+    for a web whose values are of one kind (mixed): EntityRequestMode's eax holds the object GameObjectFromHandle
+    hands back before the answer its ret line names (answered), and a name true of only some of a web's values
+    is none (the round's rule for mixed webs); such a web is the function's result, and is called so. Not for an x87 result
     (f0: its webs are the x87 names' own, and one may hold the parts it is worked out from, VectorDistance's
     dx then the distance), nor for a web that holds only constants (return 0 on every way it reaches)."""
     registers = {item[2] if item[0] == "def" else item[1] for item in items}
@@ -139,9 +142,9 @@ def returned_name(writer, variables, items):
         if not name or name != "result" and not name.startswith("result_"):
             return None
     else:
-        # (what a result line calls what it hands back, else result)
+        # (what a result line calls what it hands back, where every value of the web is of one kind, else result)
         name = writer.emitter.result_names.get((writer.entry, register))
-        if name is None or writer.emitter.local_name(name) is None:
+        if name is None or writer.emitter.local_name(name) is None or mixed(writer, variables, items):
             name = "result"
     if constants_only(writer, variables, items, parameter):
         return None    # (one that holds only constants: t-constants' fold writes them where they are read)
@@ -173,3 +176,12 @@ def constants_only(writer, variables, items, parameter):
                 and all(isinstance(arg, ir.Reg) and arg.index == statement.index for arg in value.args)):
             return False
     return True
+
+
+def mixed(writer, variables, items):
+    """Whether the web's values are of more than one kind (the writer's definition_kinds), leaving out the
+    constants (a return 0 on the way that fails) and a tail call's result (the callee's, handed straight back)."""
+    kept = [item for item in items
+            if not (item[0] == "def" and isinstance(variables.statement_of(item[1]), ir.TailCall))
+            and not writer.constant_definition(variables, item)]
+    return len(writer.definition_kinds(variables, kept)) > 1
