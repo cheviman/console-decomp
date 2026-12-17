@@ -3,9 +3,9 @@
 """
 Name:        recompiled.py
 Description: what a function left recompiled reads, writes and takes, as the decompiled C that calls it sees it
-Version:     0.4.5
+Version:     0.5.0
 Created:     27-10-2026
-Modified:    08-12-2026
+Modified:    17-12-2026
 Author:      Sebastian Toyos
 
 The decompiled C calls the functions that stay recompiled (the x87's, the ones that call through a
@@ -208,6 +208,8 @@ class Summaries:
         self.icall_guessed = set()      # the ones of icalls whose words the code does not say (Scan.call_words)
         self.site_words = {}    # a function followed -> {a call's return address: the words it hands, None if not said}
         self.site_scans = {}    # a call's return address -> the functions followed through it
+        self.answered = {}      # a library's entry the port answers by hand -> its Summary by its convention,
+                                # where its machine code is not known (answered.py)
 
     def fragment(self, address):
         """Code no function's bounds hold (memmove's tails, past where the disassembler ends it), decoded
@@ -353,6 +355,8 @@ class Summaries:
                 if not getattr(found, "uneven", False):
                     break
         self.site_words.pop(entry, None)
+        if entry in self.answered:
+            return self.answered[entry]
         return Summary(known=False, why=str(problem))
 
     def words_at(self, return_address):
