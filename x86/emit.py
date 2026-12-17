@@ -33,7 +33,7 @@ from decompiler import cprint, emit, structure
 from decompiler.stack import MEMORY_SP
 from v60 import ir
 
-from . import constant_reads, frame_records, frame_view, slot_names, worked_out, x87_names
+from . import constant_reads, frame_records, frame_view, slot_names, webs, worked_out, x87_names
 from .profile import ARG0, ARGUMENTS, EAX, FLOAT0, FLOATS, FRAME
 
 
@@ -1234,7 +1234,8 @@ class X86Writer(emit.FunctionWriter):
                  ("element offset",
                   lambda: self.worked(variables).element_offset_name(root, items) if defs else None),
                  ("field bits", lambda: self.worked(variables).field_bits_name(root, items) if defs else None),
-                 ("mixed", lambda: self.mixed_hint(variables, root, items, depth) if defs else None))
+                 ("mixed", lambda: self.mixed_hint(variables, root, items, depth) if defs else None),
+                 ("returned", lambda: webs.returned_name(self, variables, items)))
         for how, rule in rules:
             name = rule()
             if name is not None:
@@ -1962,6 +1963,16 @@ class X86Writer(emit.FunctionWriter):
             return [f"MEM{statement.bits}({self.exact(statement.address)}) = "
                     f"{self.stored(statement.value, statement.bits)};"]
         return super().statement(statement)
+
+    def passed_name(self, variables, root, items):
+        # (not for what a call hands back anew where a ret line names it: webs.py)
+        if webs.named_back(self, variables, items):
+            return None
+        return super().passed_name(variables, root, items)
+
+    def fresh_outputs(self, statement):
+        # (and a register a call takes and hands back as a new value: webs.py)
+        return super().fresh_outputs(statement) | webs.handed_anew(self, statement)
 
     def effect(self, statement):
         name = statement.name
