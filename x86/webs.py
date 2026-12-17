@@ -133,9 +133,8 @@ def returned_name(writer, variables, items):
     returned = writer.returned
     if returned is None or returned[0] != "r" or returned[1] != register or register in FLOATS:
         return None
-    if all(writer.constant_definition(variables, item) for item in items):
-        return None    # (one that holds only constants: t-constants' fold writes them where they are read)
-    if ("r", register) in {tuple(value[:2]) for value in writer.params}:
+    parameter = ("r", register) in {tuple(value[:2]) for value in writer.params}
+    if parameter:
         name = variables.entry_names.get(register)
         if not name or name != "result" and not name.startswith("result_"):
             return None
@@ -144,6 +143,8 @@ def returned_name(writer, variables, items):
         name = writer.emitter.result_names.get((writer.entry, register))
         if name is None or writer.emitter.local_name(name) is None:
             name = "result"
+    if constants_only(writer, variables, items, parameter):
+        return None    # (one that holds only constants: t-constants' fold writes them where they are read)
     mine = set(items)
     for (statement_id, index), definitions in variables.implicit.items():
         if index == register and not mine.isdisjoint(definitions) \
@@ -151,3 +152,24 @@ def returned_name(writer, variables, items):
             return name
     return None
 
+
+def constants_only(writer, variables, items, parameter):
+    """Whether every value of the web is a constant: a register set to one (the writer's constant_definition), or
+    cleared by itself (xor eax, eax, which reads the register only to clear it: the core joins it to the value
+    the function was entered with, which is no value of the web where the register is no parameter); a tail call's
+    result, which goes back as it comes, is in no variable (AIGroupReset: eax = 0, return 0 or AIGroupClear's)."""
+    for item in items:
+        if item[0] == "entry":
+            if parameter:
+                return False
+            continue
+        if writer.constant_definition(variables, item):
+            continue
+        statement = variables.statement_of(item[1])
+        if isinstance(statement, ir.TailCall):
+            continue    # (what the function it goes on in hands back: return AIGroupClear(...), in no variable)
+        value = statement.value if isinstance(statement, ir.SetReg) else None
+        if not (isinstance(value, ir.Op) and value.name in ("xor", "sub") and len(value.args) == 2
+                and all(isinstance(arg, ir.Reg) and arg.index == statement.index for arg in value.args)):
+            return False
+    return True
