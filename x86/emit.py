@@ -34,6 +34,7 @@ from decompiler.stack import MEMORY_SP
 from v60 import ir
 
 from . import frame_view, worked_out
+from . import byte_switches
 from .profile import ARG0, ARGUMENTS, EAX, FLOAT0, FLOATS, FRAME
 
 
@@ -1767,6 +1768,9 @@ class X86Writer(emit.FunctionWriter):
         if isinstance(node, structure.Switch):
             # (the table is read before the cases are written: a switch in one of them opens its own)
             self.emitter.open_table(node.value)
+            lines = byte_switches.written(self, node, depth)     # (a sparse switch's: on its index)
+            if lines is not None:
+                return lines
         return super().node(node, depth, last)
 
     def ending(self, end):
@@ -1932,6 +1936,8 @@ class X86Emitter(emit.Emitter):
         super().__init__(functions, signatures, names, (MEMORY_SP,), set(), memory_, always, self.table_word)
         self.tables = {}            # a jump table's address -> its entries, for the switches written on
                                     # their index (disassembler.Program.index_tables, set by decompile.py)
+        self.byte_tables = {}       # the same of the sparse switches, read by a byte of a table of their own
+                                    # (byte_switches.tables, set by decompile.py)
         self.open = threading.local()   # the table of the switch being written, of each thread (table)
         self.register_names = {MEMORY_SP: "g_esp"}
         self.layouts = layouts
